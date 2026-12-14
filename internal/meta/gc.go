@@ -18,12 +18,12 @@ const (
 
 // GCStats describes one compaction.
 type GCStats struct {
-	Needles   int
-	Live      int
-	Orphans   int
-	Before    int64
-	After     int64
-	Reclaimed int64
+	Needles   int   `json:"needles"`
+	Live      int   `json:"live"`
+	Orphans   int   `json:"orphans"`
+	Before    int64 `json:"before"`
+	After     int64 `json:"after"`
+	Reclaimed int64 `json:"reclaimed"`
 }
 
 // GC copies needles still referenced by objects, multipart parts, or a

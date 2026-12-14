@@ -8,6 +8,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -15,17 +16,23 @@ import (
 const (
 	// StreamingPayload is the SigV4 content hash for signed aws-chunked bodies.
 	StreamingPayload = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+	// StreamingPayloadTrailer is signed aws-chunked with a signed trailer block.
+	StreamingPayloadTrailer = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
 	// StreamingUnsignedTrailer is aws-chunked without chunk signatures.
-	// Trailer lines after the final chunk are discarded and not authenticated.
+	// A trailer signature, when the client sends one, is still verified.
 	StreamingUnsignedTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 
 	// ChunkSigned verifies STREAMING-AWS4-HMAC-SHA256-PAYLOAD chunk signatures.
 	ChunkSigned = 1
 	// ChunkUnsigned decodes STREAMING-UNSIGNED-PAYLOAD-TRAILER bodies.
 	ChunkUnsigned = 2
+	// ChunkSignedTrailer verifies chunk signatures and x-amz-trailer-signature.
+	ChunkSignedTrailer = 3
 
-	chunkSigPrefix = "chunk-signature="
-	streamAlgo     = "AWS4-HMAC-SHA256-PAYLOAD"
+	chunkSigPrefix   = "chunk-signature="
+	trailerSigHeader = "x-amz-trailer-signature"
+	streamAlgo       = "AWS4-HMAC-SHA256-PAYLOAD"
+	trailerAlgo      = "AWS4-HMAC-SHA256-TRAILER"
 )
 
 var (
@@ -35,6 +42,8 @@ var (
 	ErrChunkSig = errors.New("sigv4: chunk signature mismatch")
 	// ErrChunkSize means the decoded byte count is not x-amz-decoded-content-length.
 	ErrChunkSize = errors.New("sigv4: decoded content length mismatch")
+	// ErrTrailerSig means x-amz-trailer-signature is missing or does not match.
+	ErrTrailerSig = errors.New("sigv4: trailer signature mismatch")
 )
 
 // SignChunk returns the lowercase hex signature of one streaming chunk.
@@ -52,28 +61,68 @@ func chunkStringToSign(amz, scope, prev string, chunk []byte) string {
 }
 
 // OpenChunk wraps an aws-chunked body. decoded is x-amz-decoded-content-length.
-// The returned reader yields raw object bytes and does not buffer a chunk.
-func (v *Verifier) OpenChunk(body io.Reader, mode int, auth AuthResult, decoded int64) io.Reader {
+// trailers lists names from x-amz-trailer, in canonical order. The returned
+// reader yields raw object bytes and does not buffer a chunk.
+func (v *Verifier) OpenChunk(body io.Reader, mode int, auth AuthResult, decoded int64, trailers []string) io.Reader {
 	if body == nil {
 		body = strings.NewReader("")
 	}
-	return newChunkReader(body, mode, v.cred.SecretKey, auth, decoded)
+	cr := newChunkReader(body, mode, v.cred.SecretKey, auth, decoded)
+	if len(trailers) > 0 {
+		names := make([]string, 0, len(trailers))
+		for _, t := range trailers {
+			t = strings.ToLower(strings.TrimSpace(t))
+			if t != "" && t != trailerSigHeader {
+				names = append(names, t)
+			}
+		}
+		cr.trailers = names
+	}
+	return cr
+}
+
+// TrailerCanonical is the SigV4 trailer block: lowercase "name:value\n" pairs, in order.
+// The wire encoding uses CRLF; the signed bytes use LF only.
+func TrailerCanonical(pairs [][2]string) string {
+	var b strings.Builder
+	for _, p := range pairs {
+		name := strings.ToLower(strings.TrimSpace(p[0]))
+		if name == "" || name == trailerSigHeader {
+			continue
+		}
+		b.WriteString(name)
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(p[1]))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// SignTrailer returns the lowercase hex trailer signature.
+// prevSig is the final 0-byte chunk signature, or the request signature when
+// chunk signatures are not used. canonical is TrailerCanonical output.
+func SignTrailer(secret, amzDate, scopeDate, region, service, prevSig, canonical string) string {
+	sum := sha256.Sum256([]byte(canonical))
+	scope := scopeDate + "/" + region + "/" + service + "/" + terminator
+	sts := trailerAlgo + "\n" + amzDate + "\n" + scope + "\n" + prevSig + "\n" + hex.EncodeToString(sum[:])
+	return hexEncode(hmacSHA256(signingKey(secret, scopeDate, region, service), sts))
 }
 
 type chunkReader struct {
-	br      *bufio.Reader
-	mode    int
-	secret  string
-	auth    AuthResult
-	scope   string
-	prev    string
-	expect  int64
-	decoded int64
-	left    int64
-	sig     string
-	hash    hash.Hash
-	state   int
-	err     error
+	br       *bufio.Reader
+	mode     int
+	secret   string
+	auth     AuthResult
+	scope    string
+	prev     string
+	expect   int64
+	decoded  int64
+	left     int64
+	sig      string
+	hash     hash.Hash
+	trailers []string
+	state    int
+	err      error
 }
 
 const (
@@ -152,7 +201,7 @@ func (c *chunkReader) nextChunk() error {
 		}
 		return err
 	}
-	size, sig, err := parseChunkLine(line, c.mode == ChunkSigned)
+	size, sig, err := parseChunkLine(line, c.signedChunks())
 	if err != nil {
 		return err
 	}
@@ -160,11 +209,7 @@ func (c *chunkReader) nextChunk() error {
 		if err := c.checkSig(sig, nil); err != nil {
 			return err
 		}
-		if c.mode == ChunkSigned {
-			if err := readCRLF(c.br); err != nil {
-				return err
-			}
-		} else if err := skipTrailers(c.br); err != nil {
+		if err := c.finishTrailers(); err != nil {
 			return err
 		}
 		if c.expect >= 0 && c.decoded != c.expect {
@@ -193,8 +238,81 @@ func (c *chunkReader) finishData() error {
 	return nil
 }
 
+func (c *chunkReader) signedChunks() bool {
+	return c.mode == ChunkSigned || c.mode == ChunkSignedTrailer
+}
+
+func (c *chunkReader) finishTrailers() error {
+	switch c.mode {
+	case ChunkSigned:
+		return readCRLF(c.br)
+	case ChunkUnsigned, ChunkSignedTrailer:
+		headers, err := readTrailers(c.br)
+		if err != nil {
+			return err
+		}
+		return c.checkTrailer(headers)
+	default:
+		return ErrChunkFormat
+	}
+}
+
+func (c *chunkReader) checkTrailer(headers map[string]string) error {
+	for _, name := range c.trailers {
+		if _, ok := headers[name]; !ok {
+			return ErrChunkFormat
+		}
+	}
+	sig, sent := headers[trailerSigHeader]
+	if c.mode == ChunkSignedTrailer && (!sent || sig == "") {
+		return ErrTrailerSig
+	}
+	if !sent || sig == "" {
+		return nil
+	}
+	names := c.trailers
+	if len(names) == 0 {
+		names = namesExceptSignature(headers)
+	}
+	canon := canonicalTrailer(names, headers)
+	sum := sha256.Sum256([]byte(canon))
+	sts := trailerAlgo + "\n" + c.auth.AmzDate + "\n" + c.scope + "\n" + c.prev + "\n" + hex.EncodeToString(sum[:])
+	want := hmacSHA256(signingKey(c.secret, c.auth.ScopeDate, c.auth.Region, c.auth.Service), sts)
+	got, decErr := hex.DecodeString(sig)
+	ok := decErr == nil && len(got) == len(want) && subtle.ConstantTimeCompare(got, want) == 1
+	if !ok {
+		subtle.ConstantTimeCompare(want, want)
+		return ErrTrailerSig
+	}
+	return nil
+}
+
+func canonicalTrailer(names []string, headers map[string]string) string {
+	pairs := make([][2]string, 0, len(names))
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" || name == trailerSigHeader {
+			continue
+		}
+		pairs = append(pairs, [2]string{name, headers[name]})
+	}
+	return TrailerCanonical(pairs)
+}
+
+func namesExceptSignature(headers map[string]string) []string {
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		if name == trailerSigHeader {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func (c *chunkReader) checkSig(sig string, sum []byte) error {
-	if c.mode != ChunkSigned {
+	if !c.signedChunks() {
 		return nil
 	}
 	var chunkHash []byte
@@ -274,17 +392,27 @@ func readCRLF(r *bufio.Reader) error {
 	return nil
 }
 
-func skipTrailers(r *bufio.Reader) error {
+func readTrailers(r *bufio.Reader) (map[string]string, error) {
+	out := map[string]string{}
 	for {
 		line, err := readChunkLine(r)
 		if err == io.EOF {
-			return nil
+			return out, nil
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if line == "" {
-			return nil
+			return out, nil
 		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			return nil, ErrChunkFormat
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			return nil, ErrChunkFormat
+		}
+		out[name] = strings.TrimSpace(value)
 	}
 }

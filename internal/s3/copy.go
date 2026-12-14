@@ -1,13 +1,17 @@
 package s3
 
 import (
+	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kzxl/z-io/internal/meta"
+	"github.com/kzxl/z-io/internal/volume"
 )
 
 type copyResult struct {
@@ -17,7 +21,17 @@ type copyResult struct {
 	ETag         string
 }
 
+type copyPartResult struct {
+	XMLName      xml.Name `xml:"CopyPartResult"`
+	Xmlns        string   `xml:"xmlns,attr"`
+	LastModified string
+	ETag         string
+}
+
 func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	if !h.allowPut(w, r, bucket, key) {
+		return
+	}
 	srcBucket, srcKey, err := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -40,10 +54,79 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		return
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
+	h.puts.Add(1)
 	writeXML(w, http.StatusOK, copyResult{
 		Xmlns:        "http://s3.amazonaws.com/doc/2006-03-01/",
 		LastModified: obj.ModTime.UTC().Format("2006-01-02T15:04:05.000Z"),
 		ETag:         quoteETag(obj.ETag),
+	})
+}
+
+func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string, partNum int) {
+	srcBucket, srcKey, err := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	if !meta.ValidBucket(srcBucket) || !meta.ValidKey(srcKey) {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The copy source is not valid.")
+		return
+	}
+	var src io.Reader
+	var n int64
+	if rh := r.Header.Get("X-Amz-Copy-Source-Range"); rh != "" {
+		obj, herr := h.store.Head(srcBucket, srcKey)
+		if herr != nil {
+			h.writeErr(w, r, herr)
+			return
+		}
+		start, end, rerr := parseRange(rh, obj.Size)
+		if rerr != nil {
+			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(obj.Size, 10))
+			h.fail(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable.")
+			return
+		}
+		_, src, err = h.store.GetRange(srcBucket, srcKey, start, end)
+		if err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+		n = end - start + 1
+	} else {
+		obj, reader, gerr := h.store.Get(srcBucket, srcKey)
+		if gerr != nil {
+			h.writeErr(w, r, gerr)
+			return
+		}
+		src = reader
+		n = obj.Size
+	}
+	if c, ok := src.(io.Closer); ok {
+		defer c.Close()
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+	res, err := h.store.WriteNeedle(src, func(res volume.AppendResult) error {
+		if res.Size != n {
+			return errIncomplete
+		}
+		return nil
+	})
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	etag := hex.EncodeToString(res.MD5)
+	if err := h.store.AddPart(bucket, key, uploadID, partNum, etag, res.Size, res.Extent); err != nil {
+		h.store.Abandon(res.Extent)
+		h.writeErr(w, r, err)
+		return
+	}
+	w.Header().Set("ETag", quoteETag(etag))
+	h.puts.Add(1)
+	writeXML(w, http.StatusOK, copyPartResult{
+		Xmlns:        "http://s3.amazonaws.com/doc/2006-03-01/",
+		LastModified: time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
+		ETag:         quoteETag(etag),
 	})
 }
 

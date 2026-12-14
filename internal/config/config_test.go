@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"testing"
+	"time"
 )
 
 func TestParseRequiresDataAndKeys(t *testing.T) {
@@ -17,8 +18,15 @@ func TestParseRequiresDataAndKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AccessKey != "ak" || cfg.SecretKey != "sk" || cfg.Region != "us-east-1" || cfg.Rate != 10 || cfg.Addr != ":9000" {
+	if cfg.AccessKey != "ak" || cfg.SecretKey != "sk" || cfg.Region != "us-east-1" || cfg.Rate != 10 || cfg.Addr != ":9000" || cfg.GCInterval != 0 || cfg.VirtualHost != "" {
 		t.Fatalf("%+v", cfg)
+	}
+	cfg, err = Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-gc-interval", "30s", "-virtual-host", "localhost"})
+	if err != nil || cfg.GCInterval != 30*time.Second || cfg.VirtualHost != "localhost" {
+		t.Fatalf("gc %v %+v", err, cfg)
+	}
+	if _, err := Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-gc-interval", "-1s"}); err == nil {
+		t.Fatal("expected negative gc interval to fail")
 	}
 	_, err = Parse([]string{"-h"})
 	if !errors.Is(err, flag.ErrHelp) {

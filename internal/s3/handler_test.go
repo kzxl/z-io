@@ -290,10 +290,21 @@ func TestListDelimiterAndContinuation(t *testing.T) {
 	if !strings.Contains(page, "<Key>photos/a.jpg</Key>") || !strings.Contains(page, "<Key>photos/b.jpg</Key>") {
 		t.Fatalf("prefix %s", page)
 	}
-	res = e.do(t, http.MethodGet, "/bkt?list-type=1", "", nil, nil)
+	res = e.do(t, http.MethodGet, "/bkt?list-type=1&max-keys=2", "", nil, nil)
 	body = readBody(t, res)
-	if res.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("list v1 %d %s", res.StatusCode, body)
+	page = string(body)
+	if res.StatusCode != http.StatusOK || bytes.Contains(body, []byte("KeyCount")) || bytes.Contains(body, []byte("NextContinuationToken")) {
+		t.Fatalf("list v1 %d %s", res.StatusCode, page)
+	}
+	if !bytes.Contains(body, []byte("<IsTruncated>true</IsTruncated>")) || !bytes.Contains(body, []byte("<Marker></Marker>")) {
+		t.Fatalf("list v1 page %s", page)
+	}
+	marker := xmlTag(t, page, "NextMarker")
+	res = e.do(t, http.MethodGet, "/bkt?max-keys=10&marker="+url.QueryEscape(marker), "", nil, nil)
+	body = readBody(t, res)
+	page = string(body)
+	if res.StatusCode != http.StatusOK || bytes.Contains(body, []byte("<KeyCount>")) || !bytes.Contains(body, []byte("<Marker>"+marker+"</Marker>")) {
+		t.Fatalf("list v1 default %d %s", res.StatusCode, page)
 	}
 }
 
@@ -302,7 +313,7 @@ func TestMultipartRangeAndAbort(t *testing.T) {
 	res := e.do(t, http.MethodPut, "/bkt", "", nil, nil)
 	_ = readBody(t, res)
 
-	const partSize = 1 << 20
+	const partSize = 5 << 20
 	fills := []byte{0x11, 0x22, 0x33}
 	parts := make([][]byte, len(fills))
 	var cat []byte
@@ -695,7 +706,8 @@ func TestCopyObject(t *testing.T) {
 
 	res = e.do(t, http.MethodPost, "/bkt/mp?uploads", "", nil, map[string]string{"Content-Type": "text/plain"})
 	uploadID := xmlTag(t, string(readBody(t, res)), "UploadId")
-	res = e.do(t, http.MethodPut, "/bkt/mp?partNumber=1&uploadId="+uploadID, "", strings.NewReader("aa"), nil)
+	part1 := bytes.Repeat([]byte("a"), 5<<20)
+	res = e.do(t, http.MethodPut, "/bkt/mp?partNumber=1&uploadId="+uploadID, "", bytes.NewReader(part1), nil)
 	e1 := res.Header.Get("ETag")
 	_ = readBody(t, res)
 	res = e.do(t, http.MethodPut, "/bkt/mp?partNumber=2&uploadId="+uploadID, "", strings.NewReader("bb"), nil)
@@ -714,8 +726,9 @@ func TestCopyObject(t *testing.T) {
 		t.Fatalf("copied mp etag %s want %s", res.Header.Get("ETag"), mpETag)
 	}
 	res = e.do(t, http.MethodGet, "/other/mp", "", nil, nil)
-	if string(readBody(t, res)) != "aabb" {
-		t.Fatal("copied multipart body")
+	copied := readBody(t, res)
+	if len(copied) != len(part1)+2 || string(copied[len(copied)-2:]) != "bb" || copied[0] != 'a' {
+		t.Fatalf("copied multipart body len %d", len(copied))
 	}
 
 	res = e.do(t, http.MethodPut, "/bkt/ver", "", nil, map[string]string{"X-Amz-Copy-Source": "/bkt/src?versionId=1"})

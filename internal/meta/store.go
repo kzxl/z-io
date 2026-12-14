@@ -183,6 +183,31 @@ func (s *Store) HasBucket(name string) error {
 	return nil
 }
 
+// Usage is a point-in-time count of committed objects and the volume end offset.
+type Usage struct {
+	VolumeBytes int64
+	Objects     int
+	Buckets     int
+}
+
+// Usage reports committed objects and the volume's next append offset.
+func (s *Store) Usage() (Usage, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.vol == nil {
+		return Usage{}, ErrClosed
+	}
+	n := 0
+	for _, b := range s.buckets {
+		n += len(b.objects)
+	}
+	return Usage{
+		VolumeBytes: s.vol.End(),
+		Objects:     n,
+		Buckets:     len(s.buckets),
+	}, nil
+}
+
 // ListBuckets returns buckets sorted by name.
 func (s *Store) ListBuckets() []BucketInfo {
 	s.mu.RLock()

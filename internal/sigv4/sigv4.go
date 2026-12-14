@@ -191,7 +191,7 @@ func headersToSign(r *http.Request) []string {
 		if lk == "authorization" {
 			continue
 		}
-		if lk == "content-type" || strings.HasPrefix(lk, "x-amz-") {
+		if lk == "content-type" || lk == "content-md5" || lk == "if-match" || lk == "if-none-match" || strings.HasPrefix(lk, "x-amz-") {
 			set[lk] = struct{}{}
 		}
 	}

@@ -2,7 +2,7 @@
 
 Tóm tắt tiếng Việt. Tài liệu chính là [README.md](README.md) (tiếng Anh).
 
-Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart.
+Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host.
 
 Dự án độc lập: không liên kết, không được bảo trợ, và không phải sản phẩm của Amazon hay MinIO. "S3" và "Amazon S3" là trademark của Amazon. z-io không dùng logo hay tên thương mại của các bên đó.
 
@@ -22,16 +22,27 @@ Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`. 
 ## P1
 
 - **Presigned URL**: query `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, `X-Amz-Signature`. GET và PUT. Hết hạn hoặc sai chữ ký thì từ chối. Tuổi tối đa 7 ngày. Payload của URL là `UNSIGNED-PAYLOAD`.
-- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (chữ ký từng chunk) và `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (bỏ trailer, không xác thực trailer). PutObject và UploadPart giải mã streaming, không buffer cả object. Cần `x-amz-decoded-content-length`.
+- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (chữ ký từng chunk) và `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. PutObject và UploadPart giải mã streaming, không buffer cả object. Cần `x-amz-decoded-content-length`. Chữ ký trailer nằm ở P1.5.
 - **CopyObject**: `x-amz-copy-source`, cùng bucket hoặc cross-bucket, path-style. `x-amz-metadata-directive` là `COPY` (mặc định) hoặc `REPLACE` (đổi Content-Type). ETag giữ nguyên vì extent được chia sẻ, kể cả multipart `hex-N`.
-- **GC needle mồ côi**: `(*meta.Store).GC` quét volume, copy needle còn được object, part multipart, hoặc `WriteNeedle` chưa commit tham chiếu, rồi đổi file. Object sống vẫn đọc được. Không chạy lúc Open.
+- **GC needle mồ côi**: `(*meta.Store).GC` quét volume, copy needle còn được object, part multipart, hoặc `WriteNeedle` chưa commit tham chiếu, rồi đổi file. Object sống vẫn đọc được. Không chạy lúc Open. P1.5 chạy theo chu kỳ hoặc `POST /zio/v1/gc`.
 - **Multipart bền**: Create, UploadPart, Abort, Complete ghi vào `meta.log`. Đóng Store rồi mở lại vẫn Complete hoặc Abort đúng.
+
+## P1.5
+
+- **GC trong tiến trình**: `-gc-interval` (ví dụ `1h`, `0` = tắt) gọi `Store.GC` nền. `POST /zio/v1/gc` chạy một lần và trả JSON (`needles`, `live`, `orphans`, `before`, `after`, `reclaimed`). Cần cùng cặp SigV4 với API dữ liệu. Object sống vẫn đọc được.
+- **If-Match / If-None-Match**: GetObject và HeadObject trả 304 khi `If-None-Match` khớp, 412 khi `If-Match` không khớp. PutObject và CopyObject trả 412 và không ghi đè khi điều kiện sai. Nhận `*` và danh sách cách nhau bởi dấu phẩy.
+- **UploadPartCopy**: `x-amz-copy-source` trên UploadPart, kèm `x-amz-copy-source-range` nếu có. Byte được stream thành part mới. CompleteMultipartUpload từ chối part không phải part cuối nếu nhỏ hơn 5 MiB (`EntityTooSmall`).
+- **Chữ ký trailer**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` kiểm từng chunk và `x-amz-trailer-signature`. `STREAMING-UNSIGNED-PAYLOAD-TRAILER` vẫn nhận trailer checksum không ký, và kiểm `x-amz-trailer-signature` khi client gửi. Sai hoặc thiếu chữ ký ở chế độ có ký thì `SignatureDoesNotMatch`, không lưu object.
+- **ListObjects v1**: không có `list-type`, hoặc `list-type=1`, dùng `marker` / `NextMarker`. `list-type=2` vẫn là ListObjectsV2.
+- **DeleteObjects**: `POST /{bucket}?delete`, bắt buộc `Content-MD5` của body XML. Tối đa 1000 key. Key không tồn tại vẫn tính là đã xóa. `Quiet=true` không liệt kê key thành công. Presigned POST dùng được vì query auth không khóa ở GET/PUT.
+- **Health và metrics**: `GET /health` và `HEAD /health` trả `ok`, không cần credential. `GET /metrics` là `text/plain`: `uptime_seconds`, `puts`, `gets`, `errors`, `volume_bytes`, `objects`. Hai path này được dành riêng khi query rỗng.
+- **Virtual-host**: `bucket.localhost:9000/key` và `bucket.127.0.0.1:9000/key` được nhận khi Host khác địa chỉ lắng nghe. `-virtual-host example.com` dùng domain đó. `-virtual-host off` chỉ path-style. Nhãn bucket là một label DNS (không có dấu chấm).
 
 ## Non-goals
 
-Không làm: erasure coding, replica, IAM, versioning, lifecycle, SSE-KMS, nén trong suốt.
+Không làm: erasure coding, cụm replica, IAM/policy đầy đủ, versioning, lifecycle, SSE-KMS, object lock, S3 Select, nén trong suốt.
 
-Cũng chưa làm: virtual-host, ListObjects v1, UploadPartCopy, chữ ký trailer (`x-amz-trailer-signature`), min part 5 MiB, nhiều volume, `x-amz-checksum-*`, ACL/tagging/policy. GC không có endpoint HTTP hay vòng lặp nền trong `cmd/zio`. Gọi `Store.GC` từ tiến trình đang giữ Store.
+Cũng chưa làm: nhiều volume, kiểm giá trị `x-amz-checksum-*` (có kiểm chữ ký trailer, không kiểm byte checksum), ACL, tagging.
 
 ## Layout đĩa
 
@@ -52,11 +63,17 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 Cặp `zioadmin` / `zioadmin-secret` chỉ là khóa demo. Đừng dùng cho dữ liệu thật.
 
-Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`.
+Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_VIRTUAL_HOST`.
 
-Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn). Thư mục dữ liệu và cả hai khóa là bắt buộc.
+Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn), GC interval `0` (không GC nền), virtual-host tự nhận. Thư mục dữ liệu và cả hai khóa là bắt buộc.
 
-Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region trùng `-region`. Payload hash: `UNSIGNED-PAYLOAD`, SHA-256, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, hoặc `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+```powershell
+go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
+```
+
+Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region trùng `-region`. Payload hash: `UNSIGNED-PAYLOAD`, SHA-256, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, hoặc `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+
+`GET /health` không cần chữ ký. `POST /zio/v1/gc` thì cần. Path đó được dành riêng, không phải key của bucket.
 
 ## Test
 
@@ -64,4 +81,4 @@ Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_pa
 go test ./...
 ```
 
-Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, needle, meta, GC, ETag multipart, httptest Put/Get/Head/Delete/List/Copy/overwrite, multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host, multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.

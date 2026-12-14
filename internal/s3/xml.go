@@ -13,6 +13,7 @@ import (
 )
 
 func (h *Handler) fail(w http.ResponseWriter, r *http.Request, status int, code, msg string) {
+	h.errors.Add(1)
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
 	var b bytes.Buffer
@@ -66,6 +67,44 @@ func writeList(w http.ResponseWriter, bucket, prefix, delim, token, startAfter, 
 	writeTag(ew, "IsTruncated", strconv.FormatBool(page.IsTruncated))
 	if page.IsTruncated && page.NextToken != "" {
 		writeTag(ew, "NextContinuationToken", page.NextToken)
+	}
+	for _, it := range page.Items {
+		if it.CommonPrefix {
+			_, _ = io.WriteString(ew, "<CommonPrefixes>")
+			writeTag(ew, "Prefix", encKey(it.Name, enc))
+			_, _ = io.WriteString(ew, "</CommonPrefixes>")
+			continue
+		}
+		_, _ = io.WriteString(ew, "<Contents>")
+		writeTag(ew, "Key", encKey(it.Name, enc))
+		writeTag(ew, "LastModified", it.Object.ModTime.UTC().Format("2006-01-02T15:04:05.000Z"))
+		writeTag(ew, "ETag", quoteETag(it.Object.ETag))
+		writeTag(ew, "Size", strconv.FormatInt(it.Object.Size, 10))
+		writeTag(ew, "StorageClass", "STANDARD")
+		_, _ = io.WriteString(ew, "</Contents>")
+	}
+	_, _ = io.WriteString(ew, "</ListBucketResult>")
+}
+
+func writeListV1(w http.ResponseWriter, bucket, prefix, delim, marker, enc string, maxKeys int, page meta.ListPage) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	ew := &errWriter{w: w}
+	_, _ = io.WriteString(ew, xml.Header)
+	_, _ = io.WriteString(ew, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	writeTag(ew, "Name", bucket)
+	writeTag(ew, "Prefix", encKey(prefix, enc))
+	writeTag(ew, "Marker", encKey(marker, enc))
+	if delim != "" {
+		writeTag(ew, "Delimiter", encKey(delim, enc))
+	}
+	writeTag(ew, "MaxKeys", strconv.Itoa(maxKeys))
+	if enc != "" {
+		writeTag(ew, "EncodingType", enc)
+	}
+	writeTag(ew, "IsTruncated", strconv.FormatBool(page.IsTruncated))
+	if page.IsTruncated && len(page.Items) > 0 {
+		writeTag(ew, "NextMarker", encKey(page.Items[len(page.Items)-1].Name, enc))
 	}
 	for _, it := range page.Items {
 		if it.CommonPrefix {

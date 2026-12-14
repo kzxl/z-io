@@ -8,16 +8,19 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config is the process configuration.
 type Config struct {
-	Addr      string
-	DataDir   string
-	AccessKey string
-	SecretKey string
-	Region    string
-	Rate      int
+	Addr        string
+	DataDir     string
+	AccessKey   string
+	SecretKey   string
+	Region      string
+	Rate        int
+	GCInterval  time.Duration
+	VirtualHost string
 }
 
 // Parse reads flags. Defaults come from the environment.
@@ -30,16 +33,24 @@ func Parse(args []string) (Config, error) {
 	secret := fs.String("secret-key", env("ZIO_SECRET_KEY", ""), "SigV4 secret key")
 	region := fs.String("region", env("ZIO_REGION", "us-east-1"), "SigV4 region")
 	rate := fs.Int("rate", envInt("ZIO_RATE", 0), "admission limit in requests per second (0 = unlimited)")
+	gc := fs.String("gc-interval", env("ZIO_GC_INTERVAL", "0"), "orphan needle GC interval, for example 1h (0 disables)")
+	vh := fs.String("virtual-host", env("ZIO_VIRTUAL_HOST", ""), "virtual-host base domain, empty for auto, or off")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
+	interval, err := parseGCInterval(*gc)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
-		Addr:      strings.TrimSpace(*addr),
-		DataDir:   strings.TrimSpace(*data),
-		AccessKey: strings.TrimSpace(*access),
-		SecretKey: *secret,
-		Region:    strings.TrimSpace(*region),
-		Rate:      *rate,
+		Addr:        strings.TrimSpace(*addr),
+		DataDir:     strings.TrimSpace(*data),
+		AccessKey:   strings.TrimSpace(*access),
+		SecretKey:   *secret,
+		Region:      strings.TrimSpace(*region),
+		Rate:        *rate,
+		GCInterval:  interval,
+		VirtualHost: strings.TrimSpace(*vh),
 	}
 	if cfg.DataDir == "" {
 		return Config{}, errors.New("data directory is required (-data or ZIO_DATA_DIR)")
@@ -57,6 +68,18 @@ func Parse(args []string) (Config, error) {
 		return Config{}, fmt.Errorf("rate must be >= 0")
 	}
 	return cfg, nil
+}
+
+func parseGCInterval(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("gc-interval must be a non-negative duration (for example 1h)")
+	}
+	return d, nil
 }
 
 func env(key, def string) string {

@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: z-io
+      - uses: actions/checkout@v4
+        with:
+          repository: kzxl/ZeroGo
+          path: ZeroUniverse/ZeroGo
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+      - name: go test
+        working-directory: z-io
+        run: go test ./...

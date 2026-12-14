@@ -1,6 +1,6 @@
 # z-io
 
-Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart.
+Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names.
 
 Independent project: not affiliated with, endorsed by, or a product of Amazon or MinIO. "S3" and "Amazon S3" are trademarks of Amazon. z-io does not use those parties' logos or trade names.
 
@@ -22,16 +22,27 @@ Vietnamese summary: [README.vi.md](README.vi.md).
 ## P1
 
 - **Presigned URL**: query parameters `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, `X-Amz-Signature`. GET and PUT. Expired or incorrectly signed URLs are rejected. Maximum lifetime is 7 days. The URL payload hash is `UNSIGNED-PAYLOAD`.
-- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (per-chunk signatures) and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (trailers are discarded and not authenticated). PutObject and UploadPart decode the stream without buffering the whole object. `x-amz-decoded-content-length` is required.
+- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (per-chunk signatures) and `STREAMING-UNSIGNED-PAYLOAD-TRAILER`. PutObject and UploadPart decode the stream without buffering the whole object. `x-amz-decoded-content-length` is required. Trailer signatures are covered in P1.5.
 - **CopyObject**: `x-amz-copy-source`, same bucket or cross-bucket, path-style. `x-amz-metadata-directive` is `COPY` (default) or `REPLACE` (replaces Content-Type). The ETag is unchanged because extents are shared, including multipart `hex-N` ETags.
-- **Orphan-needle GC**: `(*meta.Store).GC` scans the volume, copies needles still referenced by an object, a multipart part, or a `WriteNeedle` that has not committed a reference, then swaps the files. Live objects remain readable. GC does not run on Open.
+- **Orphan-needle GC**: `(*meta.Store).GC` scans the volume, copies needles still referenced by an object, a multipart part, or a `WriteNeedle` that has not committed a reference, then swaps the files. Live objects remain readable. GC does not run on Open. P1.5 can run it on an interval or via `POST /zio/v1/gc`.
 - **Durable multipart**: Create, UploadPart, Abort, and Complete are appended to `meta.log`. After the Store is closed and reopened, Complete and Abort still apply to that upload.
+
+## P1.5
+
+- **GC in the process**: `-gc-interval` (for example `1h`, or `0` to disable) runs `Store.GC` in the background. `POST /zio/v1/gc` runs one pass and returns JSON (`needles`, `live`, `orphans`, `before`, `after`, `reclaimed`). The call requires the same SigV4 credentials as the data API. Live objects stay readable.
+- **If-Match / If-None-Match**: on GetObject and HeadObject, a match of `If-None-Match` returns 304 and a miss of `If-Match` returns 412. On PutObject and CopyObject, a failed precondition returns 412 and does not replace the object. `*` and a comma-separated list are accepted.
+- **UploadPartCopy**: `x-amz-copy-source` on UploadPart, with optional `x-amz-copy-source-range`. Bytes are streamed into a new part. CompleteMultipartUpload rejects a non-final part smaller than 5 MiB (`EntityTooSmall`).
+- **Trailer signatures**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` verifies each chunk and `x-amz-trailer-signature`. `STREAMING-UNSIGNED-PAYLOAD-TRAILER` still accepts an unsigned checksum trailer, and verifies `x-amz-trailer-signature` when the client sends one. A bad or missing signed trailer is `SignatureDoesNotMatch` and is not stored.
+- **ListObjects v1**: a missing `list-type`, or `list-type=1`, uses `marker` / `NextMarker`. `list-type=2` stays ListObjectsV2.
+- **DeleteObjects**: `POST /{bucket}?delete` with a `Content-MD5` of the XML body. Up to 1000 keys. A missing key is reported as deleted. `Quiet=true` omits successful keys. Presigned POST works because query auth is not limited to GET and PUT.
+- **Health and metrics**: `GET /health` and `HEAD /health` return `ok` with no credentials. `GET /metrics` is `text/plain` with `uptime_seconds`, `puts`, `gets`, `errors`, `volume_bytes`, and `objects`. These two paths are reserved when the query string is empty.
+- **Virtual-hosted buckets**: `bucket.localhost:9000/key` and `bucket.127.0.0.1:9000/key` are recognized automatically when the host is not the listen host. `-virtual-host example.com` uses that base domain. `-virtual-host off` keeps path-style only. The bucket label is a single DNS label (no dots).
 
 ## Non-goals
 
-Not implemented: erasure coding, replication, IAM, versioning, lifecycle, SSE-KMS, transparent compression.
+Not implemented: erasure coding, replica clusters, a full IAM or bucket-policy language, versioning, lifecycle, SSE-KMS, object lock, S3 Select, and transparent compression.
 
-Also not implemented: virtual-hosted-style requests, ListObjects v1, UploadPartCopy, trailer signatures (`x-amz-trailer-signature`), the 5 MiB minimum part size, multiple volumes, `x-amz-checksum-*`, ACL, tagging, and bucket policy. GC has no HTTP endpoint and no background loop in `cmd/zio`. Call `Store.GC` from the process that holds the Store.
+Also not implemented: multiple volumes, validation of `x-amz-checksum-*` values (the trailer signature is checked; the checksum bytes are not), ACL, and tagging.
 
 ## Disk layout
 
@@ -52,11 +63,17 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 `zioadmin` / `zioadmin-secret` are demo keys only. Do not use them for real data.
 
-Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`.
+Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_VIRTUAL_HOST`.
 
-Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited). Data directory and both keys are required.
+Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited), GC interval `0` (no background GC), virtual-host auto. Data directory and both keys are required.
 
-Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region equal to `-region`. Payload hash may be `UNSIGNED-PAYLOAD`, a SHA-256 digest, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+```powershell
+go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
+```
+
+Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region equal to `-region`. Payload hash may be `UNSIGNED-PAYLOAD`, a SHA-256 digest, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+
+`GET /health` does not require a signature. `POST /zio/v1/gc` does. That path is reserved and is not a bucket key.
 
 ## Test
 
@@ -64,4 +81,4 @@ Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force
 go test ./...
 ```
 
-Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, needles, meta, GC, multipart ETag, httptest Put/Get/Head/Delete/List/Copy/overwrite, multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
+Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host, multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.

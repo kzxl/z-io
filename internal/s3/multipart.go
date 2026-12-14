@@ -40,6 +40,9 @@ type completePart struct {
 	ETag       string `xml:"ETag"`
 }
 
+// minPartBytes is the S3 minimum size of every part except the last one.
+const minPartBytes int64 = 5 << 20
+
 func (h *Handler) createMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) {
 	if err := h.store.HasBucket(bucket); err != nil {
 		h.writeErr(w, r, err)
@@ -73,6 +76,10 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		h.writeErr(w, r, err)
 		return
 	}
+	if r.Header.Get("X-Amz-Copy-Source") != "" {
+		h.uploadPartCopy(w, r, bucket, key, uploadID, partNum)
+		return
+	}
 	body, expect, _, err := h.openBody(r, auth)
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -99,6 +106,7 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		return
 	}
 	w.Header().Set("ETag", quoteETag(etag))
+	h.puts.Add(1)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -138,6 +146,10 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			got, ok := up.Parts[p.PartNumber]
 			if !ok || normalizeETag(p.ETag) != got.ETag {
 				h.fail(w, r, http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found.")
+				return
+			}
+			if i < len(body.Parts)-1 && got.Size < minPartBytes {
+				h.fail(w, r, http.StatusBadRequest, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size. Each part must be at least 5 MiB in size, except the last part.")
 				return
 			}
 			hexes[i] = got.ETag

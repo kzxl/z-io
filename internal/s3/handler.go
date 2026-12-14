@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kzxl/ZeroGo/resilience/ratelimit"
@@ -32,12 +33,18 @@ var (
 	errCopyVer    = errors.New("copy version")
 )
 
-// Handler serves the path-style S3 API.
+// Handler serves a path-style S3 API, plus optional virtual-hosted bucket names.
 type Handler struct {
-	store  *meta.Store
-	auth   *sigv4.Verifier
-	limit  *ratelimit.Limiter
-	region string
+	store       *meta.Store
+	auth        *sigv4.Verifier
+	limit       *ratelimit.Limiter
+	region      string
+	listenHost  string
+	virtualHost string
+	started     time.Time
+	puts        atomic.Int64
+	gets        atomic.Int64
+	errors      atomic.Int64
 }
 
 // New builds a handler. ratePerSec <= 0 disables admission control.
@@ -49,9 +56,10 @@ func New(store *meta.Store, cred sigv4.Credentials, ratePerSec int) *Handler {
 		cred.Service = "s3"
 	}
 	h := &Handler{
-		store:  store,
-		auth:   sigv4.NewVerifier(cred),
-		region: cred.Region,
+		store:   store,
+		auth:    sigv4.NewVerifier(cred),
+		region:  cred.Region,
+		started: time.Now(),
 	}
 	if ratePerSec > 0 {
 		h.limit = ratelimit.New(ratePerSec, ratelimit.Per(time.Second))
@@ -64,6 +72,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	w.Header().Set("Server", "z-io")
 	w.Header().Set("x-amz-request-id", newID())
+	if isProbe(r) {
+		if r.URL.Path == "/health" {
+			h.health(w, r)
+		} else {
+			h.metrics(w, r)
+		}
+		return
+	}
 	if h.limit != nil && !h.limit.TryWait() {
 		h.fail(w, r, http.StatusServiceUnavailable, "SlowDown", "Please reduce your request rate.")
 		return
@@ -73,7 +89,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeErr(w, r, err)
 		return
 	}
-	bucket, key := splitPath(r.URL.Path)
+	if r.Method == http.MethodPost && r.URL.Path == "/zio/v1/gc" {
+		h.gc(w, r)
+		return
+	}
+	bucket, key := h.resolvePath(r)
 	if bucket == "" {
 		if r.Method == http.MethodGet {
 			h.listBuckets(w, r)
@@ -106,6 +126,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.bucketLocation(w, r, bucket)
 	case r.Method == http.MethodGet && key == "":
 		h.listObjects(w, r, bucket, q)
+	case r.Method == http.MethodPost && key == "" && q.Has("delete"):
+		h.deleteObjects(w, r, bucket)
+	case key == "" && q.Has("delete"):
+		h.fail(w, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "DeleteObjects requires POST.")
 	case r.Method == http.MethodPost && key != "" && q.Has("uploads"):
 		h.createMultipart(w, r, bucket, key)
 	case r.Method == http.MethodPost && key != "" && q.Get("uploadId") != "":
@@ -193,8 +217,11 @@ func (h *Handler) listBuckets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listObjects(w http.ResponseWriter, r *http.Request, bucket string, q url.Values) {
-	if lt := q.Get("list-type"); lt != "" && lt != "2" {
-		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "ListObjects v1 is not implemented; use list-type=2.")
+	lt := q.Get("list-type")
+	switch lt {
+	case "", "1", "2":
+	default:
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "list-type must be 1 or 2.")
 		return
 	}
 	enc := q.Get("encoding-type")
@@ -202,33 +229,52 @@ func (h *Handler) listObjects(w http.ResponseWriter, r *http.Request, bucket str
 		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "encoding-type must be url.")
 		return
 	}
-	maxKeys := 1000
-	if raw := q.Get("max-keys"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "max-keys is invalid.")
-			return
-		}
-		if n > 1000 {
-			n = 1000
-		}
-		maxKeys = n
+	maxKeys, ok := parseMaxKeys(q.Get("max-keys"))
+	if !ok {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "max-keys is invalid.")
+		return
 	}
-	page, err := h.store.List(bucket, meta.ListOptions{
-		Prefix:     q.Get("prefix"),
-		Delimiter:  q.Get("delimiter"),
-		Token:      q.Get("continuation-token"),
-		StartAfter: q.Get("start-after"),
-		MaxKeys:    maxKeys,
-	})
+	opt := meta.ListOptions{
+		Prefix:    q.Get("prefix"),
+		Delimiter: q.Get("delimiter"),
+		MaxKeys:   maxKeys,
+	}
+	if lt == "2" {
+		opt.Token = q.Get("continuation-token")
+		opt.StartAfter = q.Get("start-after")
+	} else {
+		opt.StartAfter = q.Get("marker")
+	}
+	page, err := h.store.List(bucket, opt)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
-	writeList(w, bucket, q.Get("prefix"), q.Get("delimiter"), q.Get("continuation-token"), q.Get("start-after"), enc, maxKeys, page)
+	if lt == "2" {
+		writeList(w, bucket, opt.Prefix, opt.Delimiter, q.Get("continuation-token"), q.Get("start-after"), enc, maxKeys, page)
+		return
+	}
+	writeListV1(w, bucket, opt.Prefix, opt.Delimiter, q.Get("marker"), enc, maxKeys, page)
+}
+
+func parseMaxKeys(raw string) (int, bool) {
+	if raw == "" {
+		return 1000, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if n > 1000 {
+		return 1000, true
+	}
+	return n, true
 }
 
 func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.AuthResult, bucket, key string) {
+	if !h.allowPut(w, r, bucket, key) {
+		return
+	}
 	ctype := r.Header.Get("Content-Type")
 	if ctype == "" {
 		ctype = "application/octet-stream"
@@ -276,6 +322,7 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		return
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
+	h.puts.Add(1)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -283,6 +330,15 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	obj, err := h.store.Head(bucket, key)
 	if err != nil {
 		h.writeErr(w, r, err)
+		return
+	}
+	switch conditionalGET(obj.ETag, r.Header) {
+	case http.StatusNotModified:
+		h.writeNotModified(w, obj)
+		h.gets.Add(1)
+		return
+	case http.StatusPreconditionFailed:
+		h.fail(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the preconditions you specified did not hold.")
 		return
 	}
 	if rh := r.Header.Get("Range"); rh != "" {
@@ -299,6 +355,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		}
 		objectHeaders(w, obj, end-start+1)
 		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(obj.Size, 10))
+		h.gets.Add(1)
 		w.WriteHeader(http.StatusPartialContent)
 		copyFixed(w, reader)
 		return
@@ -309,6 +366,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		return
 	}
 	objectHeaders(w, obj, obj.Size)
+	h.gets.Add(1)
 	w.WriteHeader(http.StatusOK)
 	copyFixed(w, reader)
 }
@@ -317,6 +375,14 @@ func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key
 	obj, err := h.store.Head(bucket, key)
 	if err != nil {
 		h.writeErr(w, r, err)
+		return
+	}
+	switch conditionalGET(obj.ETag, r.Header) {
+	case http.StatusNotModified:
+		h.writeNotModified(w, obj)
+		return
+	case http.StatusPreconditionFailed:
+		h.fail(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the preconditions you specified did not hold.")
 		return
 	}
 	objectHeaders(w, obj, obj.Size)
@@ -363,6 +429,10 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Copy source versionId is not implemented.")
 	case errors.Is(err, sigv4.ErrChunkSig):
 		h.fail(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature does not match.")
+	case errors.Is(err, sigv4.ErrTrailerSig):
+		h.fail(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The trailer signature does not match.")
+	case errors.Is(err, errMissingMD5):
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "Missing required header for this request: Content-MD5.")
 	case errors.Is(err, sigv4.ErrChunkFormat), errors.Is(err, sigv4.ErrChunkSize):
 		h.fail(w, r, http.StatusBadRequest, "IncompleteBody", "The request body was not a valid aws-chunked payload.")
 	case errors.Is(err, volume.ErrCRC):
@@ -407,22 +477,41 @@ func copyFixed(w io.Writer, r io.Reader) {
 func (h *Handler) openBody(r *http.Request, auth sigv4.AuthResult) (io.Reader, int64, bool, error) {
 	sum := r.Header.Get("X-Amz-Content-Sha256")
 	switch sum {
-	case sigv4.StreamingPayload, sigv4.StreamingUnsignedTrailer:
+	case sigv4.StreamingPayload, sigv4.StreamingUnsignedTrailer, sigv4.StreamingPayloadTrailer:
 		n, err := decodedContentLength(r)
 		if err != nil {
 			return nil, 0, false, err
 		}
 		mode := sigv4.ChunkSigned
-		if sum == sigv4.StreamingUnsignedTrailer {
+		switch sum {
+		case sigv4.StreamingUnsignedTrailer:
 			mode = sigv4.ChunkUnsigned
+		case sigv4.StreamingPayloadTrailer:
+			mode = sigv4.ChunkSignedTrailer
 		}
-		return h.auth.OpenChunk(r.Body, mode, auth, n), n, false, nil
+		return h.auth.OpenChunk(r.Body, mode, auth, n, trailerNames(r)), n, false, nil
 	default:
 		if strings.HasPrefix(sum, "STREAMING-") {
 			return nil, 0, false, errStreaming
 		}
 		return r.Body, r.ContentLength, true, nil
 	}
+}
+
+func trailerNames(r *http.Request) []string {
+	raw := r.Header.Get("X-Amz-Trailer")
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func decodedContentLength(r *http.Request) (int64, error) {
@@ -518,7 +607,7 @@ func splitPath(p string) (bucket, key string) {
 }
 
 func unsupportedQuery(q url.Values) string {
-	for _, k := range []string{"acl", "tagging", "versions", "policy", "cors", "lifecycle", "website", "encryption", "torrent", "delete"} {
+	for _, k := range []string{"acl", "tagging", "versions", "policy", "cors", "lifecycle", "website", "encryption", "torrent"} {
 		if q.Has(k) {
 			return k
 		}
