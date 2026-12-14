@@ -43,6 +43,11 @@ func main() {
 	}, cfg.Rate)
 	h.SetRouting(cfg.Addr, cfg.VirtualHost)
 	h.SetCORS(cfg.CORS)
+	if err := h.SetSSEKey(cfg.SSEKey); err != nil {
+		_ = st.Close()
+		log.Fatalf("sse key: %v", err)
+	}
+	h.SetNotifyWebhook(cfg.NotifyWebhook)
 	if cfg.UploadTTL > 0 {
 		n, err := st.ExpireUploads(time.Now(), cfg.UploadTTL)
 		if err != nil {
@@ -72,6 +77,9 @@ func main() {
 	}
 	if cfg.UploadTTL > 0 {
 		go runUploadTTL(ctx, st, h, cfg.UploadTTL)
+	}
+	if cfg.LifecycleEvery > 0 {
+		go runLifecycle(ctx, st, cfg.LifecycleEvery)
 	}
 	select {
 	case <-ctx.Done():
@@ -107,6 +115,33 @@ func runGC(ctx context.Context, st *meta.Store, h *s3.Handler, every time.Durati
 			if ctx.Err() != nil {
 				return
 			}
+		}
+	}
+}
+
+func runLifecycle(ctx context.Context, st *meta.Store, every time.Duration) {
+	if every < time.Second {
+		every = time.Second
+	}
+	apply := func() {
+		stats, err := st.ApplyLifecycle(time.Now())
+		if err != nil {
+			log.Printf("lifecycle: %v", err)
+			return
+		}
+		if stats.Expired > 0 || stats.Aborted > 0 {
+			log.Printf("lifecycle: expired %d object(s), aborted %d upload(s)", stats.Expired, stats.Aborted)
+		}
+	}
+	apply()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			apply()
 		}
 	}
 }

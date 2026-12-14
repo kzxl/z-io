@@ -42,6 +42,8 @@ type Handler struct {
 	region      string
 	listenHost  string
 	virtualHost string
+	sseKey      []byte
+	notifyURL   string
 	started     time.Time
 	cors        corsConfig
 	puts        atomic.Int64
@@ -140,6 +142,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	if anonymous {
+		if h.servePublicWebsite(w, r, bucket, key) {
+			return
+		}
 		if !anonymousRead(r, bucket, key, q) || !h.publicACL(bucket, key) {
 			h.fail(w, r, http.StatusForbidden, "AccessDenied", "Authorization header is required.")
 			return
@@ -168,6 +173,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Has("tagging") {
 		h.taggingOp(w, r, bucket, key)
+		return
+	}
+	if q.Has("website") || q.Has("lifecycle") || q.Has("notification") {
+		h.bucketConfigOp(w, r, bucket, key, q)
 		return
 	}
 	if name := unsupportedQuery(q); name != "" {
@@ -361,6 +370,11 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		h.writeErr(w, r, err)
 		return
 	}
+	sse, err := h.parsePutSSE(r)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	ctype := r.Header.Get("Content-Type")
 	if ctype == "" {
 		ctype = "application/octet-stream"
@@ -382,29 +396,44 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		return
 	}
 	body = ck.wrap(body)
+	if sse != nil {
+		body = sse.wrap(body)
+	}
 	wantSHA := r.Header.Get("X-Amz-Content-Sha256")
 	wantMD5 := r.Header.Get("Content-Md5")
 	res, err := h.store.WriteNeedle(body, func(res volume.AppendResult) error {
+		sumMD5 := res.MD5
+		sumSHA := res.SHA256
+		view := digestView{crc32: res.CRC32, sha256: res.SHA256}
+		if sse != nil {
+			sumMD5 = sse.md5sum()
+			sumSHA = sse.sha256()
+			view = digestView{crc32: sse.crc32sum(), sha256: sumSHA}
+		}
 		if expect >= 0 && res.Size != expect {
 			return errIncomplete
 		}
 		if checkHash {
-			if err := checkSHA(wantSHA, res.SHA256); err != nil {
+			if err := checkSHA(wantSHA, sumSHA); err != nil {
 				return err
 			}
 		}
-		if err := checkMD5(wantMD5, res.MD5); err != nil {
+		if err := checkMD5(wantMD5, sumMD5); err != nil {
 			return err
 		}
-		return ck.verify(digestView{crc32: res.CRC32, sha256: res.SHA256})
+		return ck.verify(view)
 	})
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
+	etag := hex.EncodeToString(res.MD5)
+	if sse != nil {
+		etag = hex.EncodeToString(sse.md5sum())
+	}
 	obj := meta.Object{
 		Key:         key,
-		ETag:        hex.EncodeToString(res.MD5),
+		ETag:        etag,
 		Size:        res.Size,
 		ContentType: ctype,
 		ModTime:     time.Now().UTC(),
@@ -412,6 +441,11 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		Extents:     []volume.Extent{res.Extent},
 		ACL:         acl,
 		Tags:        tags,
+	}
+	if sse != nil {
+		obj.SSE = sse.mode
+		obj.SSEIV = append([]byte(nil), sse.iv...)
+		obj.SSEKeyMD5 = append([]byte(nil), sse.keyMD5...)
 	}
 	applyObjectChecksum(&obj, ck.persisted())
 	if err := h.store.CommitObject(bucket, obj); err != nil {
@@ -421,8 +455,10 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
 	ck.apply(w.Header())
+	writeSSEHeaders(w.Header(), obj)
 	h.puts.Add(1)
 	h.observe(&h.putUs, &h.putN, time.Since(start))
+	h.maybeNotify(bucket, key, "s3:ObjectCreated:Put")
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -439,9 +475,15 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		h.writeErr(w, r, err)
 		return
 	}
+	keyMat, err := h.sseKeyFor(r, obj)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	switch conditionalGET(obj.ETag, r.Header) {
 	case http.StatusNotModified:
 		h.maybeChecksum(w, r, obj)
+		writeSSEHeaders(w.Header(), obj)
 		h.writeNotModified(w, obj)
 		h.gets.Add(1)
 		hit = true
@@ -462,7 +504,13 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 			h.writeErr(w, r, err)
 			return
 		}
+		reader, err = applyDecrypt(reader, keyMat, obj.SSEIV, start)
+		if err != nil {
+			h.fail(w, r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.")
+			return
+		}
 		objectHeaders(w, obj, end-start+1)
+		writeSSEHeaders(w.Header(), obj)
 		h.maybeChecksum(w, r, obj)
 		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(obj.Size, 10))
 		h.gets.Add(1)
@@ -476,7 +524,13 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		h.writeErr(w, r, err)
 		return
 	}
+	reader, err = applyDecrypt(reader, keyMat, obj.SSEIV, 0)
+	if err != nil {
+		h.fail(w, r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.")
+		return
+	}
 	objectHeaders(w, obj, obj.Size)
+	writeSSEHeaders(w.Header(), obj)
 	h.maybeChecksum(w, r, obj)
 	h.gets.Add(1)
 	hit = true
@@ -490,9 +544,14 @@ func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key
 		h.writeErr(w, r, err)
 		return
 	}
+	if _, err := h.sseKeyFor(r, obj); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	switch conditionalGET(obj.ETag, r.Header) {
 	case http.StatusNotModified:
 		h.maybeChecksum(w, r, obj)
+		writeSSEHeaders(w.Header(), obj)
 		h.writeNotModified(w, obj)
 		return
 	case http.StatusPreconditionFailed:
@@ -500,6 +559,7 @@ func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key
 		return
 	}
 	objectHeaders(w, obj, obj.Size)
+	writeSSEHeaders(w.Header(), obj)
 	h.maybeChecksum(w, r, obj)
 	w.WriteHeader(http.StatusOK)
 }
@@ -515,6 +575,7 @@ func (h *Handler) deleteObject(w http.ResponseWriter, r *http.Request, bucket, k
 		h.writeErr(w, r, err)
 		return
 	}
+	h.maybeNotify(bucket, key, "s3:ObjectRemoved:Delete")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -559,6 +620,28 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "A part checksum is required for the algorithm declared on this upload.")
 	case errors.Is(err, meta.ErrNoCORS):
 		h.fail(w, r, http.StatusNotFound, "NoSuchCORSConfiguration", "The CORS configuration does not exist.")
+	case errors.Is(err, meta.ErrNoWebsite):
+		h.fail(w, r, http.StatusNotFound, "NoSuchWebsiteConfiguration", "The website configuration does not exist.")
+	case errors.Is(err, meta.ErrNoLifecycle):
+		h.fail(w, r, http.StatusNotFound, "NoSuchLifecycleConfiguration", "The lifecycle configuration does not exist.")
+	case errors.Is(err, meta.ErrBadLifecycle):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The lifecycle configuration is not valid.")
+	case errors.Is(err, errSSEConfig):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "A server-side encryption key is not configured.")
+	case errors.Is(err, errSSEKMS):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "SSE-KMS is not implemented.")
+	case errors.Is(err, errSSEMultipart):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Server-side encryption is not implemented for multipart uploads.")
+	case errors.Is(err, errSSERequest):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The server-side encryption parameters are not valid.")
+	case errors.Is(err, errSSECRequired):
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "The object was stored using SSE-C. The customer key headers are required.")
+	case errors.Is(err, errSSECDenied):
+		h.fail(w, r, http.StatusForbidden, "AccessDenied", "The SSE-C key does not match this object.")
+	case errors.Is(err, errSSECopy):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Changing encryption on CopyObject is not implemented.")
+	case errors.Is(err, errSSEChecksum):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Checksums on CopyObject of an encrypted object are not implemented.")
 	case errors.Is(err, meta.ErrBadACL):
 		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The canned ACL is not valid.")
 	case errors.Is(err, meta.ErrBadTag):
@@ -776,8 +859,41 @@ func splitPath(p string) (bucket, key string) {
 	return bucket, key
 }
 
+func (h *Handler) bucketConfigOp(w http.ResponseWriter, r *http.Request, bucket, key string, q url.Values) {
+	name := "website"
+	switch {
+	case q.Has("lifecycle"):
+		name = "lifecycle"
+	case q.Has("notification"):
+		name = "notification"
+	}
+	if key != "" {
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", name+" is not implemented.")
+		return
+	}
+	var put, get, del func(http.ResponseWriter, *http.Request, string)
+	switch name {
+	case "lifecycle":
+		put, get, del = h.putBucketLifecycle, h.getBucketLifecycle, h.deleteBucketLifecycle
+	case "notification":
+		put, get, del = h.putBucketNotification, h.getBucketNotification, h.deleteBucketNotification
+	default:
+		put, get, del = h.putBucketWebsite, h.getBucketWebsite, h.deleteBucketWebsite
+	}
+	switch r.Method {
+	case http.MethodPut:
+		put(w, r, bucket)
+	case http.MethodGet:
+		get(w, r, bucket)
+	case http.MethodDelete:
+		del(w, r, bucket)
+	default:
+		h.fail(w, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The "+name+" operation does not support this method.")
+	}
+}
+
 func unsupportedQuery(q url.Values) string {
-	for _, k := range []string{"versions", "versioning", "policy", "lifecycle", "website", "encryption", "torrent"} {
+	for _, k := range []string{"versions", "versioning", "policy", "encryption", "torrent"} {
 		if q.Has(k) {
 			return k
 		}

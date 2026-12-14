@@ -53,6 +53,13 @@ var (
 	ErrBadTag = errors.New("bad tag")
 )
 
+const (
+	// SSEAES256 is SSE-S3 (AES-256-CTR with the server key).
+	SSEAES256 = "AES256"
+	// SSEC is SSE-C. The customer key is not stored; SSEKeyMD5 identifies it.
+	SSEC = "C"
+)
+
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 // PayloadDigest is the checksum of concatenated object bytes.
@@ -91,6 +98,11 @@ type Object struct {
 	Extents       []volume.Extent
 	ACL           string
 	Tags          []Tag
+	// SSE is "", SSEAES256, or SSEC. SSEKeyMD5 and SSEIV are empty when SSE is empty.
+	// The encryption key is not stored.
+	SSE       string
+	SSEKeyMD5 []byte
+	SSEIV     []byte
 }
 
 // BucketInfo is a bucket list entry.
@@ -105,6 +117,9 @@ type bucket struct {
 	cors    string
 	acl     string
 	tags    []Tag
+	website string
+	notify  string
+	life    string
 }
 
 // Store is the on-disk index plus the volumes it references.
@@ -388,7 +403,32 @@ func (s *Store) commitObjectLocked(bucket string, obj Object) error {
 	if err := ValidateTags(obj.Tags, MaxObjectTags); err != nil {
 		return err
 	}
+	if err := checkObjectSSE(obj); err != nil {
+		return err
+	}
 	return s.appendLocked(putRecord(bucket, obj))
+}
+
+func checkObjectSSE(obj Object) error {
+	switch obj.SSE {
+	case "":
+		if len(obj.SSEKeyMD5) != 0 || len(obj.SSEIV) != 0 {
+			return ErrInvalidName
+		}
+		return nil
+	case SSEAES256:
+		if len(obj.SSEKeyMD5) != 0 || len(obj.SSEIV) != 16 {
+			return ErrInvalidName
+		}
+		return nil
+	case SSEC:
+		if len(obj.SSEKeyMD5) != 16 || len(obj.SSEIV) != 16 {
+			return ErrInvalidName
+		}
+		return nil
+	default:
+		return ErrInvalidName
+	}
 }
 
 func putRecord(bucket string, obj Object) record {
@@ -413,6 +453,9 @@ func putRecord(bucket string, obj Object) record {
 		ckParts:     parts,
 		acl:         storedACL(obj.ACL),
 		tags:        tags,
+		sse:         obj.SSE,
+		sseMD5:      string(obj.SSEKeyMD5),
+		sseIV:       string(obj.SSEIV),
 	}
 }
 
@@ -799,6 +842,9 @@ func (s *Store) apply(rec record) {
 			Extents:       append([]volume.Extent(nil), rec.extents...),
 			ACL:           displayACL(rec.acl),
 			Tags:          tags,
+			SSE:           rec.sse,
+			SSEKeyMD5:     append([]byte(nil), rec.sseMD5...),
+			SSEIV:         append([]byte(nil), rec.sseIV...),
 		}
 	case opDelete:
 		if b, ok := s.buckets[rec.bucket]; ok {
@@ -885,6 +931,30 @@ func (s *Store) apply(rec record) {
 			}
 			b.tags = tags
 		}
+	case opPutWebsite:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.website = rec.contentType
+		}
+	case opDeleteWebsite:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.website = ""
+		}
+	case opPutNotify:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.notify = rec.contentType
+		}
+	case opDeleteNotify:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.notify = ""
+		}
+	case opPutLifecycle:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.life = rec.contentType
+		}
+	case opDeleteLifecycle:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.life = ""
+		}
 	}
 }
 
@@ -893,6 +963,8 @@ func cloneObj(o *Object) Object {
 	cp.Extents = append([]volume.Extent(nil), o.Extents...)
 	cp.Checksum = append([]byte(nil), o.Checksum...)
 	cp.Tags = cloneTags(o.Tags)
+	cp.SSEKeyMD5 = append([]byte(nil), o.SSEKeyMD5...)
+	cp.SSEIV = append([]byte(nil), o.SSEIV...)
 	return cp
 }
 

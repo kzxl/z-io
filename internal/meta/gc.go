@@ -322,6 +322,21 @@ func (s *Store) writeSnapshot(mapping map[extKey]volume.Extent) error {
 				return err
 			}
 		}
+		if b.website != "" {
+			if err := write(record{op: opPutWebsite, bucket: name, contentType: b.website, mtime: b.created.UnixNano()}); err != nil {
+				return err
+			}
+		}
+		if b.notify != "" {
+			if err := write(record{op: opPutNotify, bucket: name, contentType: b.notify, mtime: b.created.UnixNano()}); err != nil {
+				return err
+			}
+		}
+		if b.life != "" {
+			if err := write(record{op: opPutLifecycle, bucket: name, contentType: b.life, mtime: b.created.UnixNano()}); err != nil {
+				return err
+			}
+		}
 	}
 	ids := make([]string, 0, len(s.uploads))
 	for id := range s.uploads {

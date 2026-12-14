@@ -58,6 +58,10 @@ type completePart struct {
 const minPartBytes int64 = 5 << 20
 
 func (h *Handler) createMultipart(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	if err := rejectMultipartSSE(r); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	if err := h.store.HasBucket(bucket); err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -100,6 +104,10 @@ func (h *Handler) createMultipart(w http.ResponseWriter, r *http.Request, bucket
 }
 
 func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.AuthResult, bucket, key, uploadID, partRaw string) {
+	if err := rejectMultipartSSE(r); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	partNum, err := strconv.Atoi(partRaw)
 	if err != nil || partNum < 1 || partNum > 10000 {
 		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "partNumber must be between 1 and 10000.")
@@ -159,6 +167,10 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 }
 
 func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
+	if err := rejectMultipartSSE(r); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	var body completeXML
 	dec := xml.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err := dec.Decode(&body); err != nil || len(body.Parts) == 0 {
@@ -292,6 +304,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 	}
 	w.Header().Set("ETag", quoteETag(committed.ETag))
 	ck.apply(w.Header())
+	h.maybeNotify(bucket, key, "s3:ObjectCreated:CompleteMultipartUpload")
 	result := completeResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
 		Location: scheme + "://" + r.Host + r.URL.EscapedPath(),

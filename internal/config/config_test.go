@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"testing"
@@ -41,5 +44,20 @@ func TestParseRequiresDataAndKeys(t *testing.T) {
 	_, err = Parse([]string{"-h"})
 	if !errors.Is(err, flag.ErrHelp) {
 		t.Fatalf("help %v", err)
+	}
+	key := bytes.Repeat([]byte{4}, 32)
+	cfg, err = Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-sse-key", base64.StdEncoding.EncodeToString(key), "-lifecycle-interval", "15m", "-notify-webhook", "https://hook.example/zio"})
+	if err != nil || cfg.LifecycleEvery != 15*time.Minute || !bytes.Equal(cfg.SSEKey, key) || cfg.NotifyWebhook != "https://hook.example/zio" {
+		t.Fatalf("p110 %v %+v", err, cfg)
+	}
+	cfg, err = Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-sse-key", hex.EncodeToString(key)})
+	if err != nil || !bytes.Equal(cfg.SSEKey, key) {
+		t.Fatalf("hex key %v", err)
+	}
+	if _, err := Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-sse-key", "short"}); err == nil {
+		t.Fatal("expected bad sse key")
+	}
+	if _, err := Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-notify-webhook", "ftp://hook.example"}); err == nil {
+		t.Fatal("expected bad webhook")
 	}
 }

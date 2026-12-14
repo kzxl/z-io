@@ -61,6 +61,7 @@ func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, bucket s
 			writeDeleteError(ew, obj.Key, "InternalError", "We encountered an internal error. Please try again.")
 			continue
 		}
+		h.maybeNotify(bucket, obj.Key, "s3:ObjectRemoved:Delete")
 		if !body.Quiet {
 			_, _ = io.WriteString(ew, "<Deleted>")
 			writeTag(ew, "Key", obj.Key)

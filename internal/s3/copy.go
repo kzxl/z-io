@@ -72,10 +72,18 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		h.writeErr(w, r, err)
 		return
 	}
+	src, herr := h.store.Head(srcBucket, srcKey)
+	if herr != nil {
+		h.writeErr(w, r, herr)
+		return
+	}
+	if err := h.checkCopySSE(r, src); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	if ck.active() {
-		src, herr := h.store.Head(srcBucket, srcKey)
-		if herr != nil {
-			h.writeErr(w, r, herr)
+		if src.SSE != "" {
+			h.writeErr(w, r, errSSEChecksum)
 			return
 		}
 		dig, derr := h.store.DigestExtents(src.Extents)
@@ -104,7 +112,9 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
 	ck.apply(w.Header())
+	writeSSEHeaders(w.Header(), obj)
 	h.puts.Add(1)
+	h.maybeNotify(bucket, key, "s3:ObjectCreated:Copy")
 	writeXML(w, http.StatusOK, copyResult{
 		Xmlns:        "http://s3.amazonaws.com/doc/2006-03-01/",
 		LastModified: obj.ModTime.UTC().Format("2006-01-02T15:04:05.000Z"),

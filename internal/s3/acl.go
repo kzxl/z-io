@@ -28,7 +28,7 @@ func anonymousRead(r *http.Request, bucket, key string, q url.Values) bool {
 	}
 	for _, name := range []string{
 		"acl", "tagging", "cors", "uploads", "delete", "location",
-		"policy", "lifecycle", "website", "encryption", "torrent",
+		"policy", "lifecycle", "website", "notification", "encryption", "torrent",
 		"versioning", "versions",
 	} {
 		if q.Has(name) {

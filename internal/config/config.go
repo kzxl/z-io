@@ -2,9 +2,12 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -13,17 +16,20 @@ import (
 
 // Config is the process configuration.
 type Config struct {
-	Addr        string
-	DataDir     string
-	AccessKey   string
-	SecretKey   string
-	Region      string
-	Rate        int
-	GCInterval  time.Duration
-	UploadTTL   time.Duration
-	VirtualHost string
-	CORS        string
-	VolumeMax   int64
+	Addr           string
+	DataDir        string
+	AccessKey      string
+	SecretKey      string
+	Region         string
+	Rate           int
+	GCInterval     time.Duration
+	UploadTTL      time.Duration
+	VirtualHost    string
+	CORS           string
+	VolumeMax      int64
+	LifecycleEvery time.Duration
+	SSEKey         []byte
+	NotifyWebhook  string
 }
 
 // Parse reads flags. Defaults come from the environment.
@@ -41,6 +47,9 @@ func Parse(args []string) (Config, error) {
 	vh := fs.String("virtual-host", env("ZIO_VIRTUAL_HOST", ""), "virtual-host base domain, empty for auto, or off")
 	cors := fs.String("cors", env("ZIO_CORS", "permissive"), "CORS mode: permissive, off, or a comma-separated origin list")
 	volMax := fs.String("volume-max-size", env("ZIO_VOLUME_MAX_SIZE", "0"), "rotate to a new volume file at this size in bytes (for example 1GiB); 0 disables")
+	life := fs.String("lifecycle-interval", env("ZIO_LIFECYCLE_INTERVAL", "0"), "apply bucket lifecycle rules on this interval, for example 1h (0 disables)")
+	sseKey := fs.String("sse-key", env("ZIO_SSE_KEY", ""), "32-byte SSE-S3 key, standard base64 or hex; empty disables SSE-S3")
+	hook := fs.String("notify-webhook", env("ZIO_NOTIFY_WEBHOOK", ""), "optional http(s) URL for a thin notification POST; empty disables delivery")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -56,18 +65,33 @@ func Parse(args []string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	lifeEvery, err := parseDurationFlag("lifecycle-interval", *life)
+	if err != nil {
+		return Config{}, err
+	}
+	key, err := parseSSEKey(*sseKey)
+	if err != nil {
+		return Config{}, err
+	}
+	webhook, err := parseWebhook(*hook)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
-		Addr:        strings.TrimSpace(*addr),
-		DataDir:     strings.TrimSpace(*data),
-		AccessKey:   strings.TrimSpace(*access),
-		SecretKey:   *secret,
-		Region:      strings.TrimSpace(*region),
-		Rate:        *rate,
-		GCInterval:  interval,
-		UploadTTL:   uploadTTL,
-		VirtualHost: strings.TrimSpace(*vh),
-		CORS:        strings.TrimSpace(*cors),
-		VolumeMax:   maxSize,
+		Addr:           strings.TrimSpace(*addr),
+		DataDir:        strings.TrimSpace(*data),
+		AccessKey:      strings.TrimSpace(*access),
+		SecretKey:      *secret,
+		Region:         strings.TrimSpace(*region),
+		Rate:           *rate,
+		GCInterval:     interval,
+		UploadTTL:      uploadTTL,
+		VirtualHost:    strings.TrimSpace(*vh),
+		CORS:           strings.TrimSpace(*cors),
+		VolumeMax:      maxSize,
+		LifecycleEvery: lifeEvery,
+		SSEKey:         key,
+		NotifyWebhook:  webhook,
 	}
 	if cfg.DataDir == "" {
 		return Config{}, errors.New("data directory is required (-data or ZIO_DATA_DIR)")
@@ -119,6 +143,35 @@ func parseSizeFlag(name, raw string) (int64, error) {
 		return 0, fmt.Errorf("%s is too large", name)
 	}
 	return n * mult, nil
+}
+
+func parseSSEKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) == 64 {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) == 32 {
+			return b, nil
+		}
+	}
+	b, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(b) != 32 {
+		return nil, errors.New("sse-key must be 32 bytes encoded as standard base64 or hex")
+	}
+	return b, nil
+}
+
+func parseWebhook(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("notify-webhook must be an http or https URL")
+	}
+	return raw, nil
 }
 
 func parseDurationFlag(name, raw string) (time.Duration, error) {

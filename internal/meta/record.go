@@ -10,19 +10,25 @@ import (
 )
 
 const (
-	opCreate       byte = 1
-	opDeleteBucket byte = 2
-	opPut          byte = 3
-	opDelete       byte = 4
-	opUploadCreate byte = 5
-	opUploadPart   byte = 6
-	opUploadDrop   byte = 7
-	opPutCORS      byte = 8
-	opDeleteCORS   byte = 9
-	opSetObjectACL byte = 10
-	opSetBucketACL byte = 11
-	opSetObjectTag byte = 12
-	opSetBucketTag byte = 13
+	opCreate          byte = 1
+	opDeleteBucket    byte = 2
+	opPut             byte = 3
+	opDelete          byte = 4
+	opUploadCreate    byte = 5
+	opUploadPart      byte = 6
+	opUploadDrop      byte = 7
+	opPutCORS         byte = 8
+	opDeleteCORS      byte = 9
+	opSetObjectACL    byte = 10
+	opSetBucketACL    byte = 11
+	opSetObjectTag    byte = 12
+	opSetBucketTag    byte = 13
+	opPutWebsite      byte = 14
+	opDeleteWebsite   byte = 15
+	opPutNotify       byte = 16
+	opDeleteNotify    byte = 17
+	opPutLifecycle    byte = 18
+	opDeleteLifecycle byte = 19
 
 	maxRecord = 1 << 20
 )
@@ -46,6 +52,11 @@ type record struct {
 	// acl and tags are set on v4 records. Empty acl means private.
 	acl  string
 	tags string
+	// sse, sseMD5, and sseIV are set on v5 object records.
+	// sse is "AES256" or "C". The encryption key is not stored.
+	sse    string
+	sseMD5 string
+	sseIV  string
 }
 
 func encodeFrame(rec record) ([]byte, error) {
@@ -64,6 +75,9 @@ func encodeFrame(rec record) ([]byte, error) {
 }
 
 func recordVer(rec record) byte {
+	if rec.sse != "" || rec.sseMD5 != "" || rec.sseIV != "" {
+		return 5
+	}
 	if rec.acl != "" || rec.tags != "" || extentsHaveVol(rec.extents) {
 		return 4
 	}
@@ -123,8 +137,8 @@ func encodeRecord(rec record) ([]byte, error) {
 		binary.LittleEndian.PutUint64(num[:], uint64(e.Size))
 		_, _ = b.Write(num[:])
 	}
-	if ver == 3 || ver == 4 {
-		if ver == 4 {
+	if ver >= 3 {
+		if ver >= 4 {
 			var vol [4]byte
 			for _, e := range rec.extents {
 				binary.LittleEndian.PutUint32(vol[:], e.Vol)
@@ -142,11 +156,22 @@ func encodeRecord(rec record) ([]byte, error) {
 		}
 		binary.LittleEndian.PutUint32(crc[:], rec.ckParts)
 		_, _ = b.Write(crc[:])
-		if ver == 4 {
+		if ver >= 4 {
 			if err := writeStr(&b, rec.acl); err != nil {
 				return nil, err
 			}
 			if err := writeStr(&b, rec.tags); err != nil {
+				return nil, err
+			}
+		}
+		if ver >= 5 {
+			if err := writeStr(&b, rec.sse); err != nil {
+				return nil, err
+			}
+			if err := writeStr(&b, rec.sseMD5); err != nil {
+				return nil, err
+			}
+			if err := writeStr(&b, rec.sseIV); err != nil {
 				return nil, err
 			}
 		}
@@ -155,7 +180,7 @@ func encodeRecord(rec record) ([]byte, error) {
 }
 
 func decodeRecord(p []byte) (record, error) {
-	if len(p) < 4 || (p[0] != 1 && p[0] != 2 && p[0] != 3 && p[0] != 4) {
+	if len(p) < 4 || p[0] < 1 || p[0] > 5 {
 		return record{}, errors.New("meta: bad record")
 	}
 	ver := p[0]
@@ -206,7 +231,7 @@ func decodeRecord(p []byte) (record, error) {
 			p = p[16:]
 		}
 	}
-	if ver == 4 {
+	if ver >= 4 {
 		if len(p) < n*4 {
 			return record{}, errors.New("meta: bad extents")
 		}
@@ -215,7 +240,7 @@ func decodeRecord(p []byte) (record, error) {
 			p = p[4:]
 		}
 	}
-	if ver == 3 || ver == 4 {
+	if ver >= 3 {
 		var sum string
 		if rec.ckAlgo, p, err = readStr(p); err != nil {
 			return record{}, err
@@ -232,17 +257,29 @@ func decodeRecord(p []byte) (record, error) {
 		}
 		rec.ckParts = binary.LittleEndian.Uint32(p[:4])
 		p = p[4:]
-		if ver == 3 {
-			if len(p) != 0 {
-				return record{}, errors.New("meta: bad checksum")
-			}
+		if ver == 3 && len(p) != 0 {
+			return record{}, errors.New("meta: bad checksum")
 		}
 	}
-	if ver == 4 {
+	if ver >= 4 {
 		if rec.acl, p, err = readStr(p); err != nil {
 			return record{}, err
 		}
 		if rec.tags, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if ver == 4 && len(p) != 0 {
+			return record{}, errors.New("meta: bad record")
+		}
+	}
+	if ver >= 5 {
+		if rec.sse, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if rec.sseMD5, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if rec.sseIV, p, err = readStr(p); err != nil {
 			return record{}, err
 		}
 		if len(p) != 0 {
