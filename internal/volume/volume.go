@@ -198,20 +198,38 @@ func (v *Volume) OpenExtents(exts []Extent) (io.ReadCloser, error) {
 	if len(exts) == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	f, err := v.openFile()
+	readers, closer, err := v.OpenEach(exts)
 	if err != nil {
 		return nil, err
 	}
-	rs := make([]io.Reader, 0, len(exts))
-	for _, ext := range exts {
+	f, ok := closer.(*os.File)
+	if !ok {
+		_ = closer.Close()
+		return nil, fmt.Errorf("volume: bad closer")
+	}
+	return &fileReader{f: f, r: io.MultiReader(readers...)}, nil
+}
+
+// OpenEach returns one reader per extent. The readers share a file handle.
+// Each reader checks its needle CRC. Close the closer after the readers are done.
+func (v *Volume) OpenEach(exts []Extent) ([]io.Reader, io.Closer, error) {
+	if len(exts) == 0 {
+		return nil, io.NopCloser(nil), nil
+	}
+	f, err := v.openFile()
+	if err != nil {
+		return nil, nil, err
+	}
+	rs := make([]io.Reader, len(exts))
+	for i, ext := range exts {
 		r, err := crcSection(f, ext)
 		if err != nil {
 			_ = f.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		rs = append(rs, r)
+		rs[i] = r
 	}
-	return &fileReader{f: f, r: io.MultiReader(rs...)}, nil
+	return rs, f, nil
 }
 
 // OpenRange reads length payload bytes starting at the logical offset start.

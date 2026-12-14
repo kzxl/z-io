@@ -57,15 +57,29 @@ type PayloadDigest struct {
 	Size   int64
 }
 
+// ObjectChecksum is an additional checksum stored with an object.
+// Algo is CRC32, CRC32C, or SHA256. Type is FULL_OBJECT or COMPOSITE.
+// Parts is the multipart part count for a composite checksum.
+type ObjectChecksum struct {
+	Algo  string
+	Type  string
+	Sum   []byte
+	Parts int
+}
+
 // Object is one committed object. Extents point at volume needles.
 type Object struct {
-	Key         string
-	ETag        string
-	Size        int64
-	ContentType string
-	ModTime     time.Time
-	CRC32       uint32
-	Extents     []volume.Extent
+	Key           string
+	ETag          string
+	Size          int64
+	ContentType   string
+	ModTime       time.Time
+	CRC32         uint32
+	ChecksumAlgo  string
+	ChecksumType  string
+	Checksum      []byte
+	ChecksumParts int
+	Extents       []volume.Extent
 }
 
 // BucketInfo is a bucket list entry.
@@ -334,7 +348,18 @@ func (s *Store) commitObjectLocked(bucket string, obj Object) error {
 	if obj.ModTime.IsZero() {
 		obj.ModTime = time.Now().UTC()
 	}
-	return s.appendLocked(record{
+	if err := checkObjectChecksum(obj); err != nil {
+		return err
+	}
+	return s.appendLocked(putRecord(bucket, obj))
+}
+
+func putRecord(bucket string, obj Object) record {
+	parts := uint32(0)
+	if obj.ChecksumParts > 0 {
+		parts = uint32(obj.ChecksumParts)
+	}
+	return record{
 		op:          opPut,
 		bucket:      bucket,
 		key:         obj.Key,
@@ -344,7 +369,42 @@ func (s *Store) commitObjectLocked(bucket string, obj Object) error {
 		mtime:       obj.ModTime.UnixNano(),
 		crc:         obj.CRC32,
 		extents:     obj.Extents,
-	})
+		ckAlgo:      obj.ChecksumAlgo,
+		ckType:      obj.ChecksumType,
+		ckSum:       obj.Checksum,
+		ckParts:     parts,
+	}
+}
+
+func checkObjectChecksum(obj Object) error {
+	if obj.ChecksumAlgo == "" && obj.ChecksumType == "" && len(obj.Checksum) == 0 && obj.ChecksumParts == 0 {
+		return nil
+	}
+	var n int
+	switch obj.ChecksumAlgo {
+	case "CRC32", "CRC32C":
+		n = 4
+	case "SHA256":
+		n = 32
+	default:
+		return fmt.Errorf("meta: bad checksum")
+	}
+	if len(obj.Checksum) != n {
+		return fmt.Errorf("meta: bad checksum")
+	}
+	switch obj.ChecksumType {
+	case "FULL_OBJECT":
+		if obj.ChecksumParts != 0 {
+			return fmt.Errorf("meta: bad checksum")
+		}
+	case "COMPOSITE":
+		if obj.ChecksumParts < 1 || obj.ChecksumParts > 10000 {
+			return fmt.Errorf("meta: bad checksum")
+		}
+	default:
+		return fmt.Errorf("meta: bad checksum")
+	}
+	return nil
 }
 
 func (s *Store) resolvePending(exts []volume.Extent) []volume.Extent {
@@ -473,6 +533,58 @@ func (s *Store) DigestExtents(exts []volume.Extent) (PayloadDigest, error) {
 // DigestMatch is DigestExtents guarded by the volume generation from LookupUpload.
 func (s *Store) DigestMatch(exts []volume.Extent, gen uint64) (PayloadDigest, error) {
 	return s.digest(exts, gen)
+}
+
+// PartDigest is the checksum of one multipart part.
+type PartDigest struct {
+	CRC32  uint32
+	CRC32C uint32
+	SHA256 []byte
+	Size   int64
+}
+
+// DigestParts hashes each extent on its own and the concatenation of all of them.
+// gen must match LookupUpload. A mismatch returns ErrStale.
+func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []PartDigest, error) {
+	s.mu.RLock()
+	if s.vol == nil {
+		s.mu.RUnlock()
+		return PayloadDigest{}, nil, ErrClosed
+	}
+	if gen != s.gen {
+		s.mu.RUnlock()
+		return PayloadDigest{}, nil, ErrStale
+	}
+	readers, closer, err := s.vol.OpenEach(exts)
+	s.mu.RUnlock()
+	if err != nil {
+		return PayloadDigest{}, nil, err
+	}
+	defer closer.Close()
+
+	full32 := crc32.NewIEEE()
+	full32c := crc32.New(crc32cTable)
+	fullSHA := sha256.New()
+	parts := make([]PartDigest, len(readers))
+	buf := make([]byte, 128<<10)
+	var total int64
+	for i, r := range readers {
+		p32 := crc32.NewIEEE()
+		p32c := crc32.New(crc32cTable)
+		pSHA := sha256.New()
+		n, err := io.CopyBuffer(io.MultiWriter(p32, p32c, pSHA, full32, full32c, fullSHA), r, buf)
+		if err != nil {
+			return PayloadDigest{}, nil, err
+		}
+		parts[i] = PartDigest{CRC32: p32.Sum32(), CRC32C: p32c.Sum32(), SHA256: pSHA.Sum(nil), Size: n}
+		total += n
+	}
+	return PayloadDigest{
+		CRC32:  full32.Sum32(),
+		CRC32C: full32c.Sum32(),
+		SHA256: fullSHA.Sum(nil),
+		Size:   total,
+	}, parts, nil
 }
 
 func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) {
@@ -608,13 +720,17 @@ func (s *Store) apply(rec record) {
 			s.buckets[rec.bucket] = b
 		}
 		b.objects[rec.key] = &Object{
-			Key:         rec.key,
-			ETag:        rec.etag,
-			Size:        rec.size,
-			ContentType: rec.contentType,
-			ModTime:     time.Unix(0, rec.mtime).UTC(),
-			CRC32:       rec.crc,
-			Extents:     append([]volume.Extent(nil), rec.extents...),
+			Key:           rec.key,
+			ETag:          rec.etag,
+			Size:          rec.size,
+			ContentType:   rec.contentType,
+			ModTime:       time.Unix(0, rec.mtime).UTC(),
+			CRC32:         rec.crc,
+			ChecksumAlgo:  rec.ckAlgo,
+			ChecksumType:  rec.ckType,
+			Checksum:      append([]byte(nil), rec.ckSum...),
+			ChecksumParts: int(rec.ckParts),
+			Extents:       append([]volume.Extent(nil), rec.extents...),
 		}
 	case opDelete:
 		if b, ok := s.buckets[rec.bucket]; ok {
@@ -643,10 +759,15 @@ func (s *Store) apply(rec record) {
 		if up == nil || rec.part < 1 || rec.part > 10000 || len(rec.extents) != 1 {
 			return
 		}
+		var mt time.Time
+		if rec.mtime != 0 {
+			mt = time.Unix(0, rec.mtime).UTC()
+		}
 		up.parts[int(rec.part)] = UploadPart{
-			ETag:   rec.etag,
-			Size:   rec.size,
-			Extent: rec.extents[0],
+			ETag:    rec.etag,
+			Size:    rec.size,
+			Extent:  rec.extents[0],
+			ModTime: mt,
 		}
 	case opUploadDrop:
 		delete(s.uploads, rec.key)
@@ -656,6 +777,7 @@ func (s *Store) apply(rec record) {
 func cloneObj(o *Object) Object {
 	cp := *o
 	cp.Extents = append([]volume.Extent(nil), o.Extents...)
+	cp.Checksum = append([]byte(nil), o.Checksum...)
 	return cp
 }
 

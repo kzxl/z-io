@@ -32,6 +32,11 @@ type record struct {
 	crc         uint32
 	part        uint32
 	extents     []volume.Extent
+	// ck* is set only for opPut when the client supplied an additional checksum.
+	ckAlgo  string
+	ckType  string
+	ckSum   []byte
+	ckParts uint32
 }
 
 func encodeFrame(rec record) ([]byte, error) {
@@ -50,8 +55,12 @@ func encodeFrame(rec record) ([]byte, error) {
 }
 
 func encodeRecord(rec record) ([]byte, error) {
+	ver := byte(2)
+	if rec.ckAlgo != "" {
+		ver = 3
+	}
 	var b bytes.Buffer
-	b.WriteByte(2)
+	b.WriteByte(ver)
 	b.WriteByte(rec.op)
 	var reserved [2]byte
 	_, _ = b.Write(reserved[:])
@@ -89,11 +98,24 @@ func encodeRecord(rec record) ([]byte, error) {
 		binary.LittleEndian.PutUint64(num[:], uint64(e.Size))
 		_, _ = b.Write(num[:])
 	}
+	if ver == 3 {
+		if err := writeStr(&b, rec.ckAlgo); err != nil {
+			return nil, err
+		}
+		if err := writeStr(&b, rec.ckType); err != nil {
+			return nil, err
+		}
+		if err := writeStr(&b, string(rec.ckSum)); err != nil {
+			return nil, err
+		}
+		binary.LittleEndian.PutUint32(crc[:], rec.ckParts)
+		_, _ = b.Write(crc[:])
+	}
 	return b.Bytes(), nil
 }
 
 func decodeRecord(p []byte) (record, error) {
-	if len(p) < 4 || (p[0] != 1 && p[0] != 2) {
+	if len(p) < 4 || (p[0] != 1 && p[0] != 2 && p[0] != 3) {
 		return record{}, errors.New("meta: bad record")
 	}
 	ver := p[0]
@@ -119,7 +141,7 @@ func decodeRecord(p []byte) (record, error) {
 	rec.mtime = int64(binary.LittleEndian.Uint64(p[8:16]))
 	rec.crc = binary.LittleEndian.Uint32(p[16:20])
 	var n int
-	if ver == 2 {
+	if ver >= 2 {
 		if len(p) < 26 {
 			return record{}, errors.New("meta: short record")
 		}
@@ -130,7 +152,8 @@ func decodeRecord(p []byte) (record, error) {
 		n = int(binary.LittleEndian.Uint16(p[20:22]))
 		p = p[22:]
 	}
-	if n > 10000 || len(p) != n*16 {
+	need := n * 16
+	if n > 10000 || (ver < 3 && len(p) != need) || (ver >= 3 && len(p) < need) {
 		return record{}, errors.New("meta: bad extents")
 	}
 	if n > 0 {
@@ -142,6 +165,23 @@ func decodeRecord(p []byte) (record, error) {
 			}
 			p = p[16:]
 		}
+	}
+	if ver >= 3 {
+		var sum string
+		if rec.ckAlgo, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if rec.ckType, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if sum, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		rec.ckSum = []byte(sum)
+		if len(p) != 4 {
+			return record{}, errors.New("meta: bad checksum")
+		}
+		rec.ckParts = binary.LittleEndian.Uint32(p)
 	}
 	return rec, nil
 }

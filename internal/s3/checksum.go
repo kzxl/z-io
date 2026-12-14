@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,14 +10,24 @@ import (
 	"hash/crc32"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/kzxl/z-io/internal/meta"
 	"github.com/kzxl/z-io/internal/sigv4"
 )
 
 // Supported object checksums are CRC32 (IEEE), CRC32C (Castagnoli), and SHA-256.
-// SHA-1 and CRC64NVME are rejected. Composite multipart checksums (value-N) are rejected.
+// SHA-1 and CRC64NVME are rejected.
+// A composite multipart checksum is the checksum of the concatenated per-part
+// checksums, written as base64-N where N is the part count. It is accepted on
+// CompleteMultipartUpload only.
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+const (
+	kindFull      = "FULL_OBJECT"
+	kindComposite = "COMPOSITE"
+)
 
 var (
 	errChecksumMismatch  = errors.New("checksum mismatch")
@@ -24,6 +35,7 @@ var (
 	errChecksumAlgo      = errors.New("checksum algorithm")
 	errChecksumMulti     = errors.New("multiple checksums")
 	errChecksumComposite = errors.New("composite checksum")
+	errChecksumParts     = errors.New("checksum part count")
 )
 
 type ckErr struct {
@@ -59,21 +71,34 @@ var checksumHeaders = []checksumHeader{
 // checksumState verifies a checksum the client declared, or computes one
 // when only x-amz-checksum-algorithm is set. A nil state means the client
 // did not ask for a checksum.
+type checksumScope int
+
+const (
+	scopePart checksumScope = iota
+	scopeObject
+	scopeComplete
+)
+
 type checksumState struct {
-	algo     string
-	want     []byte
-	declared map[string]bool
-	object   bool
-	inner    io.Reader
-	crc32c   hash.Hash32
-	echo     []byte
+	algo      string
+	kind      string
+	want      []byte
+	partCount int
+	declared  map[string]bool
+	object    bool
+	inner     io.Reader
+	crc32c    hash.Hash32
+	echo      []byte
 }
 
-func parseChecksum(r *http.Request, object bool) (*checksumState, error) {
-	switch strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Type"))) {
-	case "", "FULL_OBJECT":
-	case "COMPOSITE":
-		return nil, errChecksumComposite
+func parseChecksum(r *http.Request, scope checksumScope) (*checksumState, error) {
+	typ := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Type")))
+	switch typ {
+	case "", kindFull:
+	case kindComposite:
+		if scope != scopeComplete {
+			return nil, errChecksumComposite
+		}
 	default:
 		return nil, errChecksumInvalid
 	}
@@ -130,18 +155,32 @@ func parseChecksum(r *http.Request, object bool) (*checksumState, error) {
 		}
 	}
 	if algo == "" && got == nil && len(declared) == 0 {
+		if typ == kindComposite {
+			return nil, errChecksumInvalid
+		}
 		return nil, nil
 	}
-	st := &checksumState{algo: algo, declared: declared, object: object}
+	st := &checksumState{algo: algo, kind: typ, declared: declared, object: scope != scopePart}
 	if raw != "" {
-		sum, composite, decErr := decodeChecksum(raw, got.algo, got.n)
+		sum, parts, decErr := decodeChecksum(raw, got.algo, got.n)
 		if decErr != nil {
 			return nil, ckWrap(decErr, got.algo)
 		}
-		if composite {
+		switch {
+		case parts > 0 && scope != scopeComplete:
 			return nil, errChecksumComposite
+		case parts > 0 && typ == kindFull:
+			return nil, errChecksumInvalid
+		case parts > 0:
+			st.kind = kindComposite
+			st.partCount = parts
+		case typ == kindComposite:
+			return nil, errChecksumInvalid
 		}
 		st.want = sum
+	}
+	if st.object && st.kind == "" {
+		st.kind = kindFull
 	}
 	return st, nil
 }
@@ -164,30 +203,11 @@ func (st *checksumState) verify(crc32v, crc32c uint32, sha []byte) error {
 	if st == nil {
 		return nil
 	}
-	algo := st.algo
-	want := st.want
-	if len(st.declared) > 0 {
-		trAlgo, trWant, err := st.takeTrailer()
-		if trWant != nil {
-			if want != nil && (len(want) != len(trWant) || subtle.ConstantTimeCompare(want, trWant) != 1) {
-				return ckWrap(errChecksumMismatch, algo)
-			}
-			if algo != "" && trAlgo != "" && algo != trAlgo {
-				return errChecksumMulti
-			}
-			if algo == "" {
-				algo = trAlgo
-			}
-			if want == nil {
-				want = trWant
-			}
-		} else if want == nil {
-			if err != nil {
-				return err
-			}
-			return errChecksumInvalid
-		}
+	want, err := st.resolveWant()
+	if err != nil {
+		return err
 	}
+	algo := st.algo
 	if algo == "" {
 		return nil
 	}
@@ -210,18 +230,111 @@ func (st *checksumState) verify(crc32v, crc32c uint32, sha []byte) error {
 		return ckWrap(errChecksumMismatch, algo)
 	}
 	st.echo = append([]byte(nil), got...)
-	st.algo = algo
 	return nil
+}
+
+// verifyComposite checks a multipart composite checksum.
+// parts are per-part checksums in complete order. N in value-N must match len(parts).
+func (st *checksumState) verifyComposite(parts [][]byte) error {
+	if st == nil {
+		return nil
+	}
+	if st.kind != kindComposite {
+		return errChecksumInvalid
+	}
+	want, err := st.resolveWant()
+	if err != nil {
+		return err
+	}
+	if st.partCount != 0 && st.partCount != len(parts) {
+		return errChecksumParts
+	}
+	got, err := compositeChecksum(st.algo, parts)
+	if err != nil {
+		return err
+	}
+	if want != nil && (len(got) != len(want) || subtle.ConstantTimeCompare(got, want) != 1) {
+		return ckWrap(errChecksumMismatch, st.algo)
+	}
+	st.echo = append([]byte(nil), got...)
+	st.partCount = len(parts)
+	return nil
+}
+
+func (st *checksumState) resolveWant() ([]byte, error) {
+	algo := st.algo
+	want := st.want
+	if len(st.declared) == 0 {
+		return want, nil
+	}
+	trAlgo, trWant, err := st.takeTrailer()
+	if trWant != nil {
+		if want != nil && (len(want) != len(trWant) || subtle.ConstantTimeCompare(want, trWant) != 1) {
+			return nil, ckWrap(errChecksumMismatch, algo)
+		}
+		if algo != "" && trAlgo != "" && algo != trAlgo {
+			return nil, errChecksumMulti
+		}
+		if algo == "" {
+			st.algo = trAlgo
+		}
+		if want == nil {
+			want = trWant
+		}
+		return want, nil
+	}
+	if want == nil {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errChecksumInvalid
+	}
+	return want, nil
 }
 
 func (st *checksumState) apply(h http.Header) {
 	if st == nil || len(st.echo) == 0 {
 		return
 	}
-	h.Set(checksumHeaderName(st.algo), base64.StdEncoding.EncodeToString(st.echo))
+	typ := ""
+	parts := 0
 	if st.object {
-		h.Set("X-Amz-Checksum-Type", "FULL_OBJECT")
+		typ = kindFull
+		if st.kind == kindComposite {
+			typ = kindComposite
+			parts = st.partCount
+		}
 	}
+	h.Set(checksumHeaderName(st.algo), formatChecksumValue(st.echo, typ, parts))
+	if typ != "" {
+		h.Set("X-Amz-Checksum-Type", typ)
+	}
+}
+
+func (st *checksumState) persisted() *meta.ObjectChecksum {
+	if st == nil || st.algo == "" || len(st.echo) == 0 || !st.object {
+		return nil
+	}
+	ck := &meta.ObjectChecksum{
+		Algo: st.algo,
+		Type: kindFull,
+		Sum:  append([]byte(nil), st.echo...),
+	}
+	if st.kind == kindComposite {
+		ck.Type = kindComposite
+		ck.Parts = st.partCount
+	}
+	return ck
+}
+
+func applyObjectChecksum(obj *meta.Object, ck *meta.ObjectChecksum) {
+	if ck == nil {
+		return
+	}
+	obj.ChecksumAlgo = ck.Algo
+	obj.ChecksumType = ck.Type
+	obj.Checksum = append([]byte(nil), ck.Sum...)
+	obj.ChecksumParts = ck.Parts
 }
 
 func (st *checksumState) takeTrailer() (string, []byte, error) {
@@ -240,11 +353,11 @@ func (st *checksumState) takeTrailer() (string, []byte, error) {
 				break
 			}
 		}
-		decoded, composite, err := decodeChecksum(val, a, n)
+		decoded, parts, err := decodeChecksum(val, a, n)
 		if err != nil {
 			return "", nil, ckWrap(err, a)
 		}
-		if composite {
+		if parts > 0 {
 			return "", nil, errChecksumComposite
 		}
 		if algo != "" && algo != a {
@@ -288,18 +401,79 @@ func algoFromTrailer(name string) (string, bool) {
 	}
 }
 
-func decodeChecksum(raw, algo string, n int) ([]byte, bool, error) {
+func decodeChecksum(raw, algo string, n int) ([]byte, int, error) {
 	raw = strings.TrimSpace(raw)
-	composite := false
+	parts := 0
 	if i := strings.LastIndex(raw, "-"); i > 0 && allDigits(raw[i+1:]) {
+		pn, err := strconv.Atoi(raw[i+1:])
+		if err != nil || pn < 1 || pn > 10000 {
+			return nil, 0, ckWrap(errChecksumInvalid, algo)
+		}
 		raw = raw[:i]
-		composite = true
+		parts = pn
 	}
 	buf, err := base64.StdEncoding.DecodeString(raw)
 	if err != nil || n <= 0 || len(buf) != n {
-		return nil, composite, ckWrap(errChecksumInvalid, algo)
+		return nil, parts, ckWrap(errChecksumInvalid, algo)
 	}
-	return buf, composite, nil
+	return buf, parts, nil
+}
+
+// compositeChecksum is the checksum of the concatenated per-part checksums.
+func compositeChecksum(algo string, partSums [][]byte) ([]byte, error) {
+	var buf []byte
+	for _, p := range partSums {
+		if len(p) == 0 {
+			return nil, errChecksumInvalid
+		}
+		buf = append(buf, p...)
+	}
+	switch algo {
+	case "CRC32":
+		return u32be(crc32.ChecksumIEEE(buf)), nil
+	case "CRC32C":
+		return u32be(crc32.Checksum(buf, crc32cTable)), nil
+	case "SHA256":
+		sum := sha256.Sum256(buf)
+		return sum[:], nil
+	default:
+		return nil, errChecksumAlgo
+	}
+}
+
+func formatChecksumValue(sum []byte, typ string, parts int) string {
+	val := base64.StdEncoding.EncodeToString(sum)
+	if typ == kindComposite && parts > 0 {
+		val += "-" + strconv.Itoa(parts)
+	}
+	return val
+}
+
+func checksumModeEnabled(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Mode")), "ENABLED")
+}
+
+func writeStoredChecksum(h http.Header, obj meta.Object) {
+	if obj.ChecksumAlgo == "" || len(obj.Checksum) == 0 {
+		return
+	}
+	h.Set(checksumHeaderName(obj.ChecksumAlgo), formatChecksumValue(obj.Checksum, obj.ChecksumType, obj.ChecksumParts))
+	if obj.ChecksumType != "" {
+		h.Set("X-Amz-Checksum-Type", obj.ChecksumType)
+	}
+}
+
+func partDigestBytes(algo string, crc32v, crc32c uint32, sha []byte) []byte {
+	switch algo {
+	case "CRC32":
+		return u32be(crc32v)
+	case "CRC32C":
+		return u32be(crc32c)
+	case "SHA256":
+		return append([]byte(nil), sha...)
+	default:
+		return nil
+	}
 }
 
 func allDigits(s string) bool {

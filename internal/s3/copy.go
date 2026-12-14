@@ -46,7 +46,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		h.writeErr(w, r, err)
 		return
 	}
-	ck, err := parseChecksum(r, true)
+	ck, err := parseChecksum(r, scopeObject)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -69,7 +69,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	ctype := r.Header.Get("Content-Type")
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
-	obj, err := h.store.CopyObject(bucket, key, srcBucket, srcKey, ctype, replace)
+	obj, err := h.store.CopyObject(bucket, key, srcBucket, srcKey, ctype, replace, ck.persisted())
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -126,7 +126,7 @@ func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, bucket,
 	if c, ok := src.(io.Closer); ok {
 		defer c.Close()
 	}
-	ck, err := parseChecksum(r, false)
+	ck, err := parseChecksum(r, scopePart)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return

@@ -11,9 +11,10 @@ import (
 
 // UploadPart is one persisted multipart part.
 type UploadPart struct {
-	ETag   string
-	Size   int64
-	Extent volume.Extent
+	ETag    string
+	Size    int64
+	Extent  volume.Extent
+	ModTime time.Time
 }
 
 // Upload is a multipart session reloaded from the meta log.
@@ -95,6 +96,7 @@ func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int6
 		key:     id,
 		etag:    etag,
 		size:    size,
+		mtime:   time.Now().UnixNano(),
 		part:    uint32(part),
 		extents: []volume.Extent{cur},
 	}); err != nil {
@@ -125,6 +127,36 @@ func (s *Store) LookupUpload(bucket, key, id string) (Upload, error) {
 		Parts:       parts,
 		Gen:         s.gen,
 	}, nil
+}
+
+// ListUploads returns incomplete uploads in the bucket, ordered by key then id.
+func (s *Store) ListUploads(bucket string) ([]Upload, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.buckets[bucket]; !ok {
+		return nil, ErrNoBucket
+	}
+	out := make([]Upload, 0)
+	for id, up := range s.uploads {
+		if up.bucket != bucket {
+			continue
+		}
+		out = append(out, Upload{
+			ID:          id,
+			Bucket:      up.bucket,
+			Key:         up.key,
+			ContentType: up.ctype,
+			Created:     up.created,
+			Gen:         s.gen,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Key != out[j].Key {
+			return out[i].Key < out[j].Key
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
 // UploadCount is the number of incomplete multipart uploads.
@@ -203,7 +235,7 @@ func (s *Store) CommitUpload(bucket string, obj Object, uploadID string, gen uin
 // CopyObject commits dst as a new name for the source bytes.
 // Extents are shared, so the ETag is unchanged. replace uses contentType;
 // otherwise the source content type is kept.
-func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType string, replace bool) (Object, error) {
+func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType string, replace bool, ck *ObjectChecksum) (Object, error) {
 	if !ValidBucket(dstBucket) || !ValidKey(dstKey) {
 		return Object{}, ErrInvalidName
 	}
@@ -219,6 +251,12 @@ func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType str
 	obj := src
 	obj.Key = dstKey
 	obj.ModTime = time.Now().UTC()
+	if ck != nil {
+		obj.ChecksumAlgo = ck.Algo
+		obj.ChecksumType = ck.Type
+		obj.Checksum = append([]byte(nil), ck.Sum...)
+		obj.ChecksumParts = ck.Parts
+	}
 	if replace {
 		if contentType == "" {
 			contentType = "application/octet-stream"

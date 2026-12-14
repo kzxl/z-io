@@ -190,8 +190,8 @@ func TestChecksumHeadersAndTrailer(t *testing.T) {
 		"X-Amz-Checksum-Crc32": "y/Q5Jg==-1",
 	})
 	msg = readBody(t, res)
-	if res.StatusCode != http.StatusNotImplemented || !bytes.Contains(msg, []byte("Composite")) {
-		t.Fatalf("composite %d %s", res.StatusCode, msg)
+	if res.StatusCode != http.StatusBadRequest || !bytes.Contains(msg, []byte("BadDigest")) {
+		t.Fatalf("bad composite %d %s", res.StatusCode, msg)
 	}
 	res = e.do(t, http.MethodPost, "/bkt/mp?uploadId="+uploadID, "", strings.NewReader(complete), map[string]string{
 		"X-Amz-Checksum-Crc32": "y/Q5Jg==",

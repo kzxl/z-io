@@ -1,10 +1,12 @@
 package s3
 
 import (
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/xml"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,12 +25,16 @@ type initiateResult struct {
 }
 
 type completeResult struct {
-	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
-	Xmlns    string   `xml:"xmlns,attr"`
-	Location string
-	Bucket   string
-	Key      string
-	ETag     string
+	XMLName        xml.Name `xml:"CompleteMultipartUploadResult"`
+	Xmlns          string   `xml:"xmlns,attr"`
+	Location       string
+	Bucket         string
+	Key            string
+	ETag           string
+	ChecksumCRC32  string `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C string `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumSHA256 string `xml:"ChecksumSHA256,omitempty"`
+	ChecksumType   string `xml:"ChecksumType,omitempty"`
 }
 
 type completeXML struct {
@@ -36,8 +42,11 @@ type completeXML struct {
 }
 
 type completePart struct {
-	PartNumber int    `xml:"PartNumber"`
-	ETag       string `xml:"ETag"`
+	PartNumber     int    `xml:"PartNumber"`
+	ETag           string `xml:"ETag"`
+	ChecksumCRC32  string `xml:"ChecksumCRC32"`
+	ChecksumCRC32C string `xml:"ChecksumCRC32C"`
+	ChecksumSHA256 string `xml:"ChecksumSHA256"`
 }
 
 // minPartBytes is the S3 minimum size of every part except the last one.
@@ -80,7 +89,7 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		h.uploadPartCopy(w, r, bucket, key, uploadID, partNum)
 		return
 	}
-	ck, err := parseChecksum(r, false)
+	ck, err := parseChecksum(r, scopePart)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -139,7 +148,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 		seen[p.PartNumber] = struct{}{}
 	}
 	sort.Slice(body.Parts, func(i, j int) bool { return body.Parts[i].PartNumber < body.Parts[j].PartNumber })
-	ck, err := parseChecksum(r, true)
+	ck, err := parseChecksum(r, scopeComplete)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -175,7 +184,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			h.writeErr(w, r, err)
 			return
 		}
-		dig, err := h.store.DigestMatch(exts, up.Gen)
+		dig, partDigs, err := h.store.DigestParts(exts, up.Gen)
 		if err != nil {
 			if err == meta.ErrStale {
 				lastErr = err
@@ -188,7 +197,24 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			h.fail(w, r, http.StatusInternalServerError, "InternalError", "Part sizes did not match the stored needles.")
 			return
 		}
-		if err := ck.verify(dig.CRC32, dig.CRC32C, dig.SHA256); err != nil {
+		headerAlgo := ""
+		if ck.active() {
+			headerAlgo = ck.algo
+		}
+		if err := verifyPartChecksumXML(body.Parts, partDigs, headerAlgo); err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+		if ck.active() && ck.kind == kindComposite {
+			sums := make([][]byte, len(partDigs))
+			for i, d := range partDigs {
+				sums[i] = partDigestBytes(ck.algo, d.CRC32, d.CRC32C, d.SHA256)
+			}
+			if err := ck.verifyComposite(sums); err != nil {
+				h.writeErr(w, r, err)
+				return
+			}
+		} else if err := ck.verify(dig.CRC32, dig.CRC32C, dig.SHA256); err != nil {
 			h.writeErr(w, r, err)
 			return
 		}
@@ -200,6 +226,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			CRC32:       dig.CRC32,
 			Extents:     exts,
 		}
+		applyObjectChecksum(&obj, ck.persisted())
 		if err := h.store.CommitUpload(bucket, obj, uploadID, up.Gen); err != nil {
 			if err == meta.ErrStale {
 				lastErr = err
@@ -223,13 +250,15 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 	}
 	w.Header().Set("ETag", quoteETag(committed.ETag))
 	ck.apply(w.Header())
-	writeXML(w, http.StatusOK, completeResult{
+	result := completeResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
 		Location: scheme + "://" + r.Host + r.URL.EscapedPath(),
 		Bucket:   bucket,
 		Key:      key,
 		ETag:     quoteETag(committed.ETag),
-	})
+	}
+	fillCompleteChecksum(&result, ck.persisted())
+	writeXML(w, http.StatusOK, result)
 }
 
 func (h *Handler) abortMultipart(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string) {
@@ -238,4 +267,321 @@ func (h *Handler) abortMultipart(w http.ResponseWriter, r *http.Request, bucket,
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func fillCompleteChecksum(res *completeResult, ck *meta.ObjectChecksum) {
+	if ck == nil {
+		return
+	}
+	val := formatChecksumValue(ck.Sum, ck.Type, ck.Parts)
+	switch ck.Algo {
+	case "CRC32":
+		res.ChecksumCRC32 = val
+	case "CRC32C":
+		res.ChecksumCRC32C = val
+	case "SHA256":
+		res.ChecksumSHA256 = val
+	}
+	res.ChecksumType = ck.Type
+}
+
+func verifyPartChecksumXML(parts []completePart, digs []meta.PartDigest, headerAlgo string) error {
+	if len(parts) != len(digs) {
+		return errChecksumInvalid
+	}
+	algos := make([]string, len(parts))
+	raws := make([]string, len(parts))
+	n := 0
+	for i, p := range parts {
+		a, raw, err := listedPartAlgo(p)
+		if err != nil {
+			return err
+		}
+		algos[i], raws[i] = a, raw
+		if a != "" {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	if n != len(parts) {
+		return errChecksumInvalid
+	}
+	algo := algos[0]
+	for _, a := range algos[1:] {
+		if a != algo {
+			return errChecksumMulti
+		}
+	}
+	if headerAlgo != "" && headerAlgo != algo {
+		return errChecksumMulti
+	}
+	width := 0
+	switch algo {
+	case "CRC32", "CRC32C":
+		width = 4
+	case "SHA256":
+		width = 32
+	default:
+		return errChecksumAlgo
+	}
+	for i := range parts {
+		sum, partN, err := decodeChecksum(raws[i], algo, width)
+		if err != nil {
+			return err
+		}
+		if partN > 0 {
+			return errChecksumComposite
+		}
+		got := partDigestBytes(algo, digs[i].CRC32, digs[i].CRC32C, digs[i].SHA256)
+		if len(got) != len(sum) || subtle.ConstantTimeCompare(got, sum) != 1 {
+			return ckWrap(errChecksumMismatch, algo)
+		}
+	}
+	return nil
+}
+
+func listedPartAlgo(p completePart) (string, string, error) {
+	n := 0
+	algo, raw := "", ""
+	if p.ChecksumCRC32 != "" {
+		n++
+		algo, raw = "CRC32", p.ChecksumCRC32
+	}
+	if p.ChecksumCRC32C != "" {
+		n++
+		algo, raw = "CRC32C", p.ChecksumCRC32C
+	}
+	if p.ChecksumSHA256 != "" {
+		n++
+		algo, raw = "SHA256", p.ChecksumSHA256
+	}
+	if n > 1 {
+		return "", "", errChecksumMulti
+	}
+	return algo, strings.TrimSpace(raw), nil
+}
+
+func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, bucket, key string, q url.Values) {
+	enc := q.Get("encoding-type")
+	if enc != "" && enc != "url" {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "encoding-type must be url.")
+		return
+	}
+	maxParts, ok := parseMaxKeys(q.Get("max-parts"))
+	if !ok {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "max-parts is invalid.")
+		return
+	}
+	marker, ok := parseNonNeg(q.Get("part-number-marker"))
+	if !ok {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "part-number-marker is invalid.")
+		return
+	}
+	up, err := h.store.LookupUpload(bucket, key, q.Get("uploadId"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	nums := make([]int, 0, len(up.Parts))
+	for n := range up.Parts {
+		if n > marker {
+			nums = append(nums, n)
+		}
+	}
+	sort.Ints(nums)
+	end := maxParts
+	if end > len(nums) {
+		end = len(nums)
+	}
+	page := nums[:end]
+	truncated := end < len(nums)
+	next := 0
+	if truncated {
+		if len(page) == 0 {
+			next = marker
+		} else {
+			next = page[len(page)-1]
+		}
+	}
+	writeListParts(w, bucket, key, up, enc, marker, next, maxParts, truncated, page)
+}
+
+func writeListParts(w http.ResponseWriter, bucket, key string, up meta.Upload, enc string, marker, next, maxParts int, truncated bool, nums []int) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	ew := &errWriter{w: w}
+	_, _ = io.WriteString(ew, xml.Header)
+	_, _ = io.WriteString(ew, `<ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	writeTag(ew, "Bucket", bucket)
+	writeTag(ew, "Key", encKey(key, enc))
+	writeTag(ew, "UploadId", up.ID)
+	writeTag(ew, "PartNumberMarker", strconv.Itoa(marker))
+	if truncated {
+		writeTag(ew, "NextPartNumberMarker", strconv.Itoa(next))
+	}
+	writeTag(ew, "MaxParts", strconv.Itoa(maxParts))
+	writeTag(ew, "IsTruncated", strconv.FormatBool(truncated))
+	if enc != "" {
+		writeTag(ew, "EncodingType", enc)
+	}
+	writeTag(ew, "StorageClass", "STANDARD")
+	for _, n := range nums {
+		p := up.Parts[n]
+		mt := p.ModTime
+		if mt.IsZero() {
+			mt = up.Created
+		}
+		_, _ = io.WriteString(ew, "<Part>")
+		writeTag(ew, "PartNumber", strconv.Itoa(n))
+		writeTag(ew, "LastModified", mt.UTC().Format("2006-01-02T15:04:05.000Z"))
+		writeTag(ew, "ETag", quoteETag(p.ETag))
+		writeTag(ew, "Size", strconv.FormatInt(p.Size, 10))
+		_, _ = io.WriteString(ew, "</Part>")
+	}
+	_, _ = io.WriteString(ew, "</ListPartsResult>")
+}
+
+type mpEntry struct {
+	key    string
+	id     string
+	prefix bool
+	up     meta.Upload
+}
+
+func (h *Handler) listMultipartUploads(w http.ResponseWriter, r *http.Request, bucket string, q url.Values) {
+	enc := q.Get("encoding-type")
+	if enc != "" && enc != "url" {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "encoding-type must be url.")
+		return
+	}
+	maxUploads, ok := parseMaxKeys(q.Get("max-uploads"))
+	if !ok {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "max-uploads is invalid.")
+		return
+	}
+	uploads, err := h.store.ListUploads(bucket)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	prefix := q.Get("prefix")
+	delim := q.Get("delimiter")
+	entries := multipartEntries(uploads, prefix, delim)
+	keyMarker := q.Get("key-marker")
+	idMarker := q.Get("upload-id-marker")
+	start := 0
+	for start < len(entries) && !entryAfter(entries[start], keyMarker, idMarker) {
+		start++
+	}
+	end := start + maxUploads
+	if end > len(entries) {
+		end = len(entries)
+	}
+	page := entries[start:end]
+	truncated := end < len(entries)
+	nextKey, nextID := "", ""
+	if truncated {
+		if len(page) == 0 {
+			nextKey, nextID = keyMarker, idMarker
+		} else {
+			last := page[len(page)-1]
+			nextKey = last.key
+			if !last.prefix {
+				nextID = last.id
+			}
+		}
+	}
+	writeListUploads(w, bucket, prefix, delim, enc, keyMarker, idMarker, nextKey, nextID, maxUploads, truncated, page)
+}
+
+func multipartEntries(uploads []meta.Upload, prefix, delim string) []mpEntry {
+	seen := map[string]struct{}{}
+	entries := make([]mpEntry, 0, len(uploads))
+	for _, up := range uploads {
+		if !strings.HasPrefix(up.Key, prefix) {
+			continue
+		}
+		if delim != "" {
+			rest := up.Key[len(prefix):]
+			if i := strings.Index(rest, delim); i >= 0 {
+				cp := prefix + rest[:i+len(delim)]
+				if _, ok := seen[cp]; ok {
+					continue
+				}
+				seen[cp] = struct{}{}
+				entries = append(entries, mpEntry{key: cp, prefix: true})
+				continue
+			}
+		}
+		entries = append(entries, mpEntry{key: up.Key, id: up.ID, up: up})
+	}
+	return entries
+}
+
+func entryAfter(e mpEntry, keyMarker, idMarker string) bool {
+	if keyMarker == "" && idMarker == "" {
+		return true
+	}
+	if e.key > keyMarker {
+		return true
+	}
+	if e.key < keyMarker {
+		return false
+	}
+	if e.prefix || idMarker == "" {
+		return false
+	}
+	return e.id > idMarker
+}
+
+func writeListUploads(w http.ResponseWriter, bucket, prefix, delim, enc, keyMarker, idMarker, nextKey, nextID string, maxUploads int, truncated bool, page []mpEntry) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	ew := &errWriter{w: w}
+	_, _ = io.WriteString(ew, xml.Header)
+	_, _ = io.WriteString(ew, `<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	writeTag(ew, "Bucket", bucket)
+	writeTag(ew, "KeyMarker", encKey(keyMarker, enc))
+	writeTag(ew, "UploadIdMarker", idMarker)
+	if truncated {
+		writeTag(ew, "NextKeyMarker", encKey(nextKey, enc))
+		writeTag(ew, "NextUploadIdMarker", nextID)
+	}
+	writeTag(ew, "Prefix", encKey(prefix, enc))
+	if delim != "" {
+		writeTag(ew, "Delimiter", encKey(delim, enc))
+	}
+	if enc != "" {
+		writeTag(ew, "EncodingType", enc)
+	}
+	writeTag(ew, "MaxUploads", strconv.Itoa(maxUploads))
+	writeTag(ew, "IsTruncated", strconv.FormatBool(truncated))
+	for _, e := range page {
+		if e.prefix {
+			_, _ = io.WriteString(ew, "<CommonPrefixes>")
+			writeTag(ew, "Prefix", encKey(e.key, enc))
+			_, _ = io.WriteString(ew, "</CommonPrefixes>")
+			continue
+		}
+		_, _ = io.WriteString(ew, "<Upload>")
+		writeTag(ew, "Key", encKey(e.key, enc))
+		writeTag(ew, "UploadId", e.id)
+		writeTag(ew, "Initiated", e.up.Created.UTC().Format("2006-01-02T15:04:05.000Z"))
+		writeTag(ew, "StorageClass", "STANDARD")
+		_, _ = io.WriteString(ew, "</Upload>")
+	}
+	_, _ = io.WriteString(ew, "</ListMultipartUploadsResult>")
+}
+
+func parseNonNeg(raw string) (int, bool) {
+	if raw == "" {
+		return 0, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }

@@ -229,17 +229,9 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 			if err != nil {
 				return err
 			}
-			if err := write(record{
-				op:          opPut,
-				bucket:      name,
-				key:         o.Key,
-				contentType: o.ContentType,
-				etag:        o.ETag,
-				size:        o.Size,
-				mtime:       o.ModTime.UnixNano(),
-				crc:         o.CRC32,
-				extents:     exts,
-			}); err != nil {
+			cp := *o
+			cp.Extents = exts
+			if err := write(putRecord(name, cp)); err != nil {
 				return err
 			}
 		}
@@ -276,12 +268,17 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 			if err != nil {
 				return err
 			}
+			var mt int64
+			if !p.ModTime.IsZero() {
+				mt = p.ModTime.UnixNano()
+			}
 			if err := write(record{
 				op:      opUploadPart,
 				bucket:  up.bucket,
 				key:     id,
 				etag:    p.ETag,
 				size:    p.Size,
+				mtime:   mt,
 				part:    uint32(n),
 				extents: exts,
 			}); err != nil {

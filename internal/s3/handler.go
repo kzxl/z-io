@@ -137,6 +137,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.headBucket(w, r, bucket)
 	case r.Method == http.MethodDelete && key == "":
 		h.deleteBucket(w, r, bucket)
+	case r.Method == http.MethodGet && key == "" && q.Has("uploads"):
+		h.listMultipartUploads(w, r, bucket, q)
 	case r.Method == http.MethodGet && key == "" && q.Has("location"):
 		h.bucketLocation(w, r, bucket)
 	case r.Method == http.MethodGet && key == "":
@@ -157,6 +159,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.uploadPart(w, r, auth, bucket, key, q.Get("uploadId"), q.Get("partNumber"))
 	case r.Method == http.MethodDelete && key != "" && q.Get("uploadId") != "":
 		h.abortMultipart(w, r, bucket, key, q.Get("uploadId"))
+	case r.Method == http.MethodGet && key != "" && q.Get("uploadId") != "":
+		h.listParts(w, r, bucket, key, q)
 	case r.Method == http.MethodPut && key != "" && r.Header.Get("X-Amz-Copy-Source") != "":
 		h.copyObject(w, r, bucket, key)
 	case r.Method == http.MethodPut && key != "":
@@ -301,7 +305,7 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 	}
 	// Durability: stream the needle, fsync the volume, append meta, fsync meta, then 200.
 	// A hash mismatch or a short body truncates the tail and does not commit meta.
-	ck, err := parseChecksum(r, true)
+	ck, err := parseChecksum(r, scopeObject)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -341,6 +345,7 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		CRC32:       res.CRC32,
 		Extents:     []volume.Extent{res.Extent},
 	}
+	applyObjectChecksum(&obj, ck.persisted())
 	if err := h.store.CommitObject(bucket, obj); err != nil {
 		h.store.Abandon(res.Extent)
 		h.writeErr(w, r, err)
@@ -368,6 +373,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	}
 	switch conditionalGET(obj.ETag, r.Header) {
 	case http.StatusNotModified:
+		h.maybeChecksum(w, r, obj)
 		h.writeNotModified(w, obj)
 		h.gets.Add(1)
 		hit = true
@@ -389,6 +395,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 			return
 		}
 		objectHeaders(w, obj, end-start+1)
+		h.maybeChecksum(w, r, obj)
 		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(obj.Size, 10))
 		h.gets.Add(1)
 		hit = true
@@ -402,6 +409,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		return
 	}
 	objectHeaders(w, obj, obj.Size)
+	h.maybeChecksum(w, r, obj)
 	h.gets.Add(1)
 	hit = true
 	w.WriteHeader(http.StatusOK)
@@ -416,6 +424,7 @@ func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	switch conditionalGET(obj.ETag, r.Header) {
 	case http.StatusNotModified:
+		h.maybeChecksum(w, r, obj)
 		h.writeNotModified(w, obj)
 		return
 	case http.StatusPreconditionFailed:
@@ -423,7 +432,14 @@ func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key
 		return
 	}
 	objectHeaders(w, obj, obj.Size)
+	h.maybeChecksum(w, r, obj)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) maybeChecksum(w http.ResponseWriter, r *http.Request, obj meta.Object) {
+	if checksumModeEnabled(r) {
+		writeStoredChecksum(w.Header(), obj)
+	}
 }
 
 func (h *Handler) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
@@ -466,7 +482,9 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errChecksumMulti):
 		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "Multiple checksum algorithms were specified.")
 	case errors.Is(err, errChecksumComposite):
-		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Composite multipart checksums are not implemented.")
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "Composite checksums are only valid on CompleteMultipartUpload.")
+	case errors.Is(err, errChecksumParts):
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "The checksum part count does not match the number of parts.")
 	case errors.Is(err, errSHA):
 		h.fail(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided x-amz-content-sha256 does not match.")
 	case errors.Is(err, errIncomplete):
