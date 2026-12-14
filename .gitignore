@@ -1,0 +1,38 @@
+# Runtime data
+/data/
+
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/zio
+/bin/
+
+# Test and coverage
+*.test
+*.out
+coverage.txt
+coverage.html
+*.coverprofile
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+credentials.json
+
+# IDE and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Go workspace / vendor
+go.work
+go.work.sum
+vendor/

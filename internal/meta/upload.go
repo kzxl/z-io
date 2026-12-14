@@ -1,0 +1,208 @@
+package meta
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"time"
+
+	"github.com/kzxl/z-io/internal/volume"
+)
+
+// UploadPart is one persisted multipart part.
+type UploadPart struct {
+	ETag   string
+	Size   int64
+	Extent volume.Extent
+}
+
+// Upload is a multipart session reloaded from the meta log.
+type Upload struct {
+	ID          string
+	Bucket      string
+	Key         string
+	ContentType string
+	Parts       map[int]UploadPart
+	Gen         uint64
+}
+
+type liveUpload struct {
+	bucket string
+	key    string
+	ctype  string
+	parts  map[int]UploadPart
+}
+
+// CreateUpload records a multipart upload. The id survives process restart.
+func (s *Store) CreateUpload(bucket, key, contentType string) (string, error) {
+	if !ValidBucket(bucket) || !ValidKey(key) {
+		return "", ErrInvalidName
+	}
+	if len(contentType) > 1024 {
+		return "", ErrInvalidName
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.buckets[bucket]; !ok {
+		return "", ErrNoBucket
+	}
+	id, err := newUploadID()
+	if err != nil {
+		return "", err
+	}
+	if _, ok := s.uploads[id]; ok {
+		return "", errUploadID
+	}
+	if err := s.appendLocked(record{
+		op:          opUploadCreate,
+		bucket:      bucket,
+		key:         key,
+		contentType: contentType,
+		etag:        id,
+		mtime:       time.Now().UnixNano(),
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// AddPart journals one part. ext is the offset returned by WriteNeedle.
+func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int64, ext volume.Extent) error {
+	if part < 1 || part > 10000 || etag == "" || size < 0 {
+		return ErrInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	up, ok := s.uploads[id]
+	if !ok || up.bucket != bucket || up.key != key {
+		return ErrNoUpload
+	}
+	cur := ext
+	if moved, ok := s.pending[ext.Offset]; ok {
+		cur = moved
+	}
+	if cur.Size != size {
+		return errPartSize
+	}
+	if err := s.appendLocked(record{
+		op:      opUploadPart,
+		bucket:  bucket,
+		key:     id,
+		etag:    etag,
+		size:    size,
+		part:    uint32(part),
+		extents: []volume.Extent{cur},
+	}); err != nil {
+		return err
+	}
+	delete(s.pending, ext.Offset)
+	return nil
+}
+
+// LookupUpload returns a copy of the upload and the volume generation.
+func (s *Store) LookupUpload(bucket, key, id string) (Upload, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	up, ok := s.uploads[id]
+	if !ok || up.bucket != bucket || up.key != key {
+		return Upload{}, ErrNoUpload
+	}
+	parts := make(map[int]UploadPart, len(up.parts))
+	for n, p := range up.parts {
+		parts[n] = p
+	}
+	return Upload{
+		ID:          id,
+		Bucket:      up.bucket,
+		Key:         up.key,
+		ContentType: up.ctype,
+		Parts:       parts,
+		Gen:         s.gen,
+	}, nil
+}
+
+// DropUpload forgets an upload. Its needles become GC candidates.
+func (s *Store) DropUpload(bucket, key, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dropUploadLocked(bucket, key, id)
+}
+
+func (s *Store) dropUploadLocked(bucket, key, id string) error {
+	up, ok := s.uploads[id]
+	if !ok || up.bucket != bucket || up.key != key {
+		return ErrNoUpload
+	}
+	return s.appendLocked(record{op: opUploadDrop, key: id, mtime: time.Now().UnixNano()})
+}
+
+// CommitUpload commits the completed object and drops the upload in one lock.
+// gen must match LookupUpload. A mismatch returns ErrStale and leaves the upload.
+func (s *Store) CommitUpload(bucket string, obj Object, uploadID string, gen uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gen != s.gen {
+		return ErrStale
+	}
+	up, ok := s.uploads[uploadID]
+	if !ok || up.bucket != bucket || up.key != obj.Key {
+		return ErrNoUpload
+	}
+	if err := s.commitObjectLocked(bucket, obj); err != nil {
+		return err
+	}
+	return s.dropUploadLocked(bucket, obj.Key, uploadID)
+}
+
+// CopyObject commits dst as a new name for the source bytes.
+// Extents are shared, so the ETag is unchanged. replace uses contentType;
+// otherwise the source content type is kept.
+func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType string, replace bool) (Object, error) {
+	if !ValidBucket(dstBucket) || !ValidKey(dstKey) {
+		return Object{}, ErrInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src, err := s.headLocked(srcBucket, srcKey)
+	if err != nil {
+		return Object{}, err
+	}
+	if _, ok := s.buckets[dstBucket]; !ok {
+		return Object{}, ErrNoBucket
+	}
+	obj := src
+	obj.Key = dstKey
+	obj.ModTime = time.Now().UTC()
+	if replace {
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		if len(contentType) > 1024 {
+			return Object{}, ErrInvalidName
+		}
+		obj.ContentType = contentType
+	}
+	if err := s.commitObjectLocked(dstBucket, obj); err != nil {
+		return Object{}, err
+	}
+	return obj, nil
+}
+
+func newUploadID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+var (
+	errUploadID = errStr("upload id collision")
+	errPartSize = errStr("part size mismatch")
+)
+
+type errStr string
+
+func (e errStr) Error() string { return string(e) }

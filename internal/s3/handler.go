@@ -1,0 +1,535 @@
+// Package s3 is a path-style HTTP gateway for an S3-compatible API.
+package s3
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kzxl/ZeroGo/resilience/ratelimit"
+	"github.com/kzxl/z-io/internal/meta"
+	"github.com/kzxl/z-io/internal/sigv4"
+	"github.com/kzxl/z-io/internal/volume"
+)
+
+var (
+	errIncomplete = errors.New("incomplete body")
+	errBadDigest  = errors.New("bad digest")
+	errSHA        = errors.New("sha256 mismatch")
+	errStreaming  = errors.New("streaming payload")
+	errDecodedLen = errors.New("decoded length")
+	errBadCopy    = errors.New("bad copy source")
+	errCopyVer    = errors.New("copy version")
+)
+
+// Handler serves the path-style S3 API.
+type Handler struct {
+	store  *meta.Store
+	auth   *sigv4.Verifier
+	limit  *ratelimit.Limiter
+	region string
+}
+
+// New builds a handler. ratePerSec <= 0 disables admission control.
+func New(store *meta.Store, cred sigv4.Credentials, ratePerSec int) *Handler {
+	if cred.Region == "" {
+		cred.Region = "us-east-1"
+	}
+	if cred.Service == "" {
+		cred.Service = "s3"
+	}
+	h := &Handler{
+		store:  store,
+		auth:   sigv4.NewVerifier(cred),
+		region: cred.Region,
+	}
+	if ratePerSec > 0 {
+		h.limit = ratelimit.New(ratePerSec, ratelimit.Per(time.Second))
+	}
+	return h
+}
+
+// ServeHTTP authenticates, then dispatches a path-style request.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	w.Header().Set("Server", "z-io")
+	w.Header().Set("x-amz-request-id", newID())
+	if h.limit != nil && !h.limit.TryWait() {
+		h.fail(w, r, http.StatusServiceUnavailable, "SlowDown", "Please reduce your request rate.")
+		return
+	}
+	auth, err := h.auth.Authenticate(r, time.Now())
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	bucket, key := splitPath(r.URL.Path)
+	if bucket == "" {
+		if r.Method == http.MethodGet {
+			h.listBuckets(w, r)
+			return
+		}
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "The requested operation is not implemented.")
+		return
+	}
+	if !meta.ValidBucket(bucket) {
+		h.fail(w, r, http.StatusBadRequest, "InvalidBucketName", "The specified bucket is not valid.")
+		return
+	}
+	if key != "" && !meta.ValidKey(key) {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The specified key is not valid.")
+		return
+	}
+	q := r.URL.Query()
+	if name := unsupportedQuery(q); name != "" {
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", name+" is not implemented.")
+		return
+	}
+	switch {
+	case r.Method == http.MethodPut && key == "":
+		h.createBucket(w, r, bucket)
+	case r.Method == http.MethodHead && key == "":
+		h.headBucket(w, r, bucket)
+	case r.Method == http.MethodDelete && key == "":
+		h.deleteBucket(w, r, bucket)
+	case r.Method == http.MethodGet && key == "" && q.Has("location"):
+		h.bucketLocation(w, r, bucket)
+	case r.Method == http.MethodGet && key == "":
+		h.listObjects(w, r, bucket, q)
+	case r.Method == http.MethodPost && key != "" && q.Has("uploads"):
+		h.createMultipart(w, r, bucket, key)
+	case r.Method == http.MethodPost && key != "" && q.Get("uploadId") != "":
+		h.completeMultipart(w, r, bucket, key, q.Get("uploadId"))
+	case r.Method == http.MethodPut && key != "" && q.Get("uploadId") != "":
+		if q.Get("partNumber") == "" {
+			h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "partNumber is required.")
+			return
+		}
+		h.uploadPart(w, r, auth, bucket, key, q.Get("uploadId"), q.Get("partNumber"))
+	case r.Method == http.MethodDelete && key != "" && q.Get("uploadId") != "":
+		h.abortMultipart(w, r, bucket, key, q.Get("uploadId"))
+	case r.Method == http.MethodPut && key != "" && r.Header.Get("X-Amz-Copy-Source") != "":
+		h.copyObject(w, r, bucket, key)
+	case r.Method == http.MethodPut && key != "":
+		h.putObject(w, r, auth, bucket, key)
+	case r.Method == http.MethodGet && key != "":
+		h.getObject(w, r, bucket, key)
+	case r.Method == http.MethodHead && key != "":
+		h.headObject(w, r, bucket, key)
+	case r.Method == http.MethodDelete && key != "":
+		h.deleteObject(w, r, bucket, key)
+	default:
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "The requested operation is not implemented.")
+	}
+}
+
+func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+	if err := h.store.CreateBucket(bucket); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/"+bucket)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) headBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	if err := h.store.HasBucket(bucket); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) deleteBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	if err := h.store.DeleteBucket(bucket); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) bucketLocation(w http.ResponseWriter, r *http.Request, bucket string) {
+	if err := h.store.HasBucket(bucket); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	region := ""
+	if h.region != "us-east-1" {
+		region = h.region
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, xmlHeader())
+	_, _ = io.WriteString(w, `<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	_ = xml.EscapeText(w, []byte(region))
+	_, _ = io.WriteString(w, `</LocationConstraint>`)
+}
+
+func (h *Handler) listBuckets(w http.ResponseWriter, r *http.Request) {
+	buckets := h.store.ListBuckets()
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	ew := &errWriter{w: w}
+	_, _ = io.WriteString(ew, xmlHeader())
+	_, _ = io.WriteString(ew, `<ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>zio</ID><DisplayName>zio</DisplayName></Owner><Buckets>`)
+	for _, b := range buckets {
+		_, _ = io.WriteString(ew, "<Bucket>")
+		writeTag(ew, "Name", b.Name)
+		writeTag(ew, "CreationDate", b.Created.UTC().Format("2006-01-02T15:04:05.000Z"))
+		_, _ = io.WriteString(ew, "</Bucket>")
+	}
+	_, _ = io.WriteString(ew, "</Buckets></ListAllMyBucketsResult>")
+}
+
+func (h *Handler) listObjects(w http.ResponseWriter, r *http.Request, bucket string, q url.Values) {
+	if lt := q.Get("list-type"); lt != "" && lt != "2" {
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "ListObjects v1 is not implemented; use list-type=2.")
+		return
+	}
+	enc := q.Get("encoding-type")
+	if enc != "" && enc != "url" {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "encoding-type must be url.")
+		return
+	}
+	maxKeys := 1000
+	if raw := q.Get("max-keys"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "max-keys is invalid.")
+			return
+		}
+		if n > 1000 {
+			n = 1000
+		}
+		maxKeys = n
+	}
+	page, err := h.store.List(bucket, meta.ListOptions{
+		Prefix:     q.Get("prefix"),
+		Delimiter:  q.Get("delimiter"),
+		Token:      q.Get("continuation-token"),
+		StartAfter: q.Get("start-after"),
+		MaxKeys:    maxKeys,
+	})
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	writeList(w, bucket, q.Get("prefix"), q.Get("delimiter"), q.Get("continuation-token"), q.Get("start-after"), enc, maxKeys, page)
+}
+
+func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.AuthResult, bucket, key string) {
+	ctype := r.Header.Get("Content-Type")
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	if len(ctype) > 1024 {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "Content-Type is too long.")
+		return
+	}
+	// Durability: stream the needle, fsync the volume, append meta, fsync meta, then 200.
+	// A hash mismatch or a short body truncates the tail and does not commit meta.
+	body, expect, checkHash, err := h.openBody(r, auth)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	wantSHA := r.Header.Get("X-Amz-Content-Sha256")
+	wantMD5 := r.Header.Get("Content-Md5")
+	res, err := h.store.WriteNeedle(body, func(res volume.AppendResult) error {
+		if expect >= 0 && res.Size != expect {
+			return errIncomplete
+		}
+		if checkHash {
+			if err := checkSHA(wantSHA, res.SHA256); err != nil {
+				return err
+			}
+		}
+		return checkMD5(wantMD5, res.MD5)
+	})
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	obj := meta.Object{
+		Key:         key,
+		ETag:        hex.EncodeToString(res.MD5),
+		Size:        res.Size,
+		ContentType: ctype,
+		ModTime:     time.Now().UTC(),
+		CRC32:       res.CRC32,
+		Extents:     []volume.Extent{res.Extent},
+	}
+	if err := h.store.CommitObject(bucket, obj); err != nil {
+		h.store.Abandon(res.Extent)
+		h.writeErr(w, r, err)
+		return
+	}
+	w.Header().Set("ETag", quoteETag(obj.ETag))
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	obj, err := h.store.Head(bucket, key)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	if rh := r.Header.Get("Range"); rh != "" {
+		start, end, rerr := parseRange(rh, obj.Size)
+		if rerr != nil {
+			w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(obj.Size, 10))
+			h.fail(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable.")
+			return
+		}
+		_, reader, err := h.store.GetRange(bucket, key, start, end)
+		if err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+		objectHeaders(w, obj, end-start+1)
+		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(obj.Size, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		copyFixed(w, reader)
+		return
+	}
+	_, reader, err := h.store.Get(bucket, key)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	objectHeaders(w, obj, obj.Size)
+	w.WriteHeader(http.StatusOK)
+	copyFixed(w, reader)
+}
+
+func (h *Handler) headObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	obj, err := h.store.Head(bucket, key)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	objectHeaders(w, obj, obj.Size)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) deleteObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	if err := h.store.Delete(bucket, key); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, meta.ErrNoBucket):
+		h.fail(w, r, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.")
+	case errors.Is(err, meta.ErrNoKey):
+		h.fail(w, r, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+	case errors.Is(err, meta.ErrNotEmpty):
+		h.fail(w, r, http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty.")
+	case errors.Is(err, meta.ErrBadToken):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The continuation token is invalid.")
+	case errors.Is(err, meta.ErrInvalidName):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The bucket or key name is invalid.")
+	case errors.Is(err, meta.ErrRange):
+		h.fail(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable.")
+	case errors.Is(err, errBadDigest):
+		h.fail(w, r, http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
+	case errors.Is(err, errSHA):
+		h.fail(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided x-amz-content-sha256 does not match.")
+	case errors.Is(err, errIncomplete):
+		h.fail(w, r, http.StatusBadRequest, "IncompleteBody", "The request body was shorter than Content-Length.")
+	case errors.Is(err, meta.ErrNoUpload):
+		h.fail(w, r, http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist.")
+	case errors.Is(err, errBadPartETag):
+		h.fail(w, r, http.StatusBadRequest, "InvalidPart", "One or more of the specified parts could not be found.")
+	case errors.Is(err, errStreaming):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "This streaming payload encoding is not supported.")
+	case errors.Is(err, errDecodedLen), errors.Is(err, errBadCopy):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The request is missing or has an invalid parameter.")
+	case errors.Is(err, errCopyVer):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Copy source versionId is not implemented.")
+	case errors.Is(err, sigv4.ErrChunkSig):
+		h.fail(w, r, http.StatusForbidden, "SignatureDoesNotMatch", "The chunk signature does not match.")
+	case errors.Is(err, sigv4.ErrChunkFormat), errors.Is(err, sigv4.ErrChunkSize):
+		h.fail(w, r, http.StatusBadRequest, "IncompleteBody", "The request body was not a valid aws-chunked payload.")
+	case errors.Is(err, volume.ErrCRC):
+		h.fail(w, r, http.StatusInternalServerError, "InternalError", "Object checksum mismatch.")
+	default:
+		var ae *sigv4.AuthError
+		if errors.As(err, &ae) {
+			status := http.StatusForbidden
+			if ae.Code == "AuthorizationHeaderMalformed" || ae.Code == "AuthorizationQueryParametersError" {
+				status = http.StatusBadRequest
+			}
+			h.fail(w, r, status, ae.Code, ae.Msg)
+			return
+		}
+		log.Printf("s3: %v", err)
+		h.fail(w, r, http.StatusInternalServerError, "InternalError", "We encountered an internal error. Please try again.")
+	}
+}
+
+func objectHeaders(w http.ResponseWriter, obj meta.Object, n int64) {
+	ct := obj.ContentType
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+	w.Header().Set("ETag", quoteETag(obj.ETag))
+	w.Header().Set("Last-Modified", obj.ModTime.UTC().Format(http.TimeFormat))
+	w.Header().Set("Accept-Ranges", "bytes")
+}
+
+func copyFixed(w io.Writer, r io.Reader) {
+	if c, ok := r.(io.Closer); ok {
+		defer c.Close()
+	}
+	buf := make([]byte, 128<<10)
+	if _, err := io.CopyBuffer(w, r, buf); err != nil {
+		log.Printf("s3: stream: %v", err)
+	}
+}
+
+func (h *Handler) openBody(r *http.Request, auth sigv4.AuthResult) (io.Reader, int64, bool, error) {
+	sum := r.Header.Get("X-Amz-Content-Sha256")
+	switch sum {
+	case sigv4.StreamingPayload, sigv4.StreamingUnsignedTrailer:
+		n, err := decodedContentLength(r)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		mode := sigv4.ChunkSigned
+		if sum == sigv4.StreamingUnsignedTrailer {
+			mode = sigv4.ChunkUnsigned
+		}
+		return h.auth.OpenChunk(r.Body, mode, auth, n), n, false, nil
+	default:
+		if strings.HasPrefix(sum, "STREAMING-") {
+			return nil, 0, false, errStreaming
+		}
+		return r.Body, r.ContentLength, true, nil
+	}
+}
+
+func decodedContentLength(r *http.Request) (int64, error) {
+	raw := r.Header.Get("X-Amz-Decoded-Content-Length")
+	if raw == "" {
+		return 0, errDecodedLen
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errDecodedLen
+	}
+	return n, nil
+}
+
+func checkSHA(header string, sum []byte) error {
+	if header == "" || header == sigv4.UnsignedPayload {
+		return nil
+	}
+	if strings.HasPrefix(header, "STREAMING-") {
+		return errStreaming
+	}
+	if !strings.EqualFold(header, hex.EncodeToString(sum)) {
+		return errSHA
+	}
+	return nil
+}
+
+func checkMD5(header string, sum []byte) error {
+	if header == "" {
+		return nil
+	}
+	got, err := base64.StdEncoding.DecodeString(header)
+	if err != nil || len(got) != len(sum) || subtle.ConstantTimeCompare(got, sum) != 1 {
+		return errBadDigest
+	}
+	return nil
+}
+
+func parseRange(spec string, size int64) (start, end int64, err error) {
+	spec = strings.TrimSpace(spec)
+	if len(spec) < 6 || !strings.EqualFold(spec[:6], "bytes=") {
+		return 0, 0, meta.ErrRange
+	}
+	spec = spec[6:]
+	if strings.Contains(spec, ",") || size <= 0 {
+		return 0, 0, meta.ErrRange
+	}
+	if strings.HasPrefix(spec, "-") {
+		n, e := strconv.ParseInt(spec[1:], 10, 64)
+		if e != nil || n <= 0 {
+			return 0, 0, meta.ErrRange
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, nil
+	}
+	left, right, ok := strings.Cut(spec, "-")
+	if !ok || left == "" {
+		return 0, 0, meta.ErrRange
+	}
+	start, e := strconv.ParseInt(left, 10, 64)
+	if e != nil || start < 0 || start >= size {
+		return 0, 0, meta.ErrRange
+	}
+	if right == "" {
+		return start, size - 1, nil
+	}
+	end, e = strconv.ParseInt(right, 10, 64)
+	if e != nil || end < start {
+		return 0, 0, meta.ErrRange
+	}
+	if end >= size {
+		end = size - 1
+	}
+	return start, end, nil
+}
+
+func splitPath(p string) (bucket, key string) {
+	if p == "" || p[0] != '/' {
+		p = "/" + p
+	}
+	p = p[1:]
+	if p == "" {
+		return "", ""
+	}
+	i := strings.IndexByte(p, '/')
+	if i < 0 {
+		return p, ""
+	}
+	bucket, key = p[:i], p[i+1:]
+	return bucket, key
+}
+
+func unsupportedQuery(q url.Values) string {
+	for _, k := range []string{"acl", "tagging", "versions", "policy", "cors", "lifecycle", "website", "encryption", "torrent", "delete"} {
+		if q.Has(k) {
+			return k
+		}
+	}
+	return ""
+}
+
+func newID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func xmlHeader() string { return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" }

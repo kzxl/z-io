@@ -1,0 +1,79 @@
+// Package config loads the small set of z-io server settings.
+package config
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// Config is the process configuration.
+type Config struct {
+	Addr      string
+	DataDir   string
+	AccessKey string
+	SecretKey string
+	Region    string
+	Rate      int
+}
+
+// Parse reads flags. Defaults come from the environment.
+func Parse(args []string) (Config, error) {
+	fs := flag.NewFlagSet("zio", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	addr := fs.String("addr", env("ZIO_ADDR", "127.0.0.1:9000"), "listen address")
+	data := fs.String("data", env("ZIO_DATA_DIR", ""), "data directory")
+	access := fs.String("access-key", env("ZIO_ACCESS_KEY", ""), "SigV4 access key")
+	secret := fs.String("secret-key", env("ZIO_SECRET_KEY", ""), "SigV4 secret key")
+	region := fs.String("region", env("ZIO_REGION", "us-east-1"), "SigV4 region")
+	rate := fs.Int("rate", envInt("ZIO_RATE", 0), "admission limit in requests per second (0 = unlimited)")
+	if err := fs.Parse(args); err != nil {
+		return Config{}, err
+	}
+	cfg := Config{
+		Addr:      strings.TrimSpace(*addr),
+		DataDir:   strings.TrimSpace(*data),
+		AccessKey: strings.TrimSpace(*access),
+		SecretKey: *secret,
+		Region:    strings.TrimSpace(*region),
+		Rate:      *rate,
+	}
+	if cfg.DataDir == "" {
+		return Config{}, errors.New("data directory is required (-data or ZIO_DATA_DIR)")
+	}
+	if cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return Config{}, errors.New("access key and secret key are required (-access-key/-secret-key or ZIO_ACCESS_KEY/ZIO_SECRET_KEY)")
+	}
+	if cfg.Region == "" {
+		cfg.Region = "us-east-1"
+	}
+	if cfg.Addr == "" {
+		cfg.Addr = "127.0.0.1:9000"
+	}
+	if cfg.Rate < 0 {
+		return Config{}, fmt.Errorf("rate must be >= 0")
+	}
+	return cfg, nil
+}
+
+func env(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}
