@@ -1,9 +1,10 @@
 // Package meta is the durable bucket/object index.
 //
-// Object bytes live in a volume. This package appends a meta record only after
-// the needle has been fsynced. A crash before that record is durable leaves the
-// needle unreachable, so Get cannot return a short body. Orphan needles stay
-// until Store.GC compacts the volume. Open does not collect them.
+// Object bytes live in one or more append-only volume files. This package
+// appends a meta record only after the needle has been fsynced. A crash before
+// that record is durable leaves the needle unreachable, so Get cannot return a
+// short body. Orphan needles stay until Store.GC compacts the volumes. Open
+// does not collect them.
 package meta
 
 import (
@@ -46,6 +47,10 @@ var (
 	ErrStale = errors.New("stale generation")
 	// ErrClosed means the store has been closed.
 	ErrClosed = errors.New("store closed")
+	// ErrBadACL means the canned ACL is missing or not one this server accepts.
+	ErrBadACL = errors.New("bad acl")
+	// ErrBadTag means a tag key or value failed validation.
+	ErrBadTag = errors.New("bad tag")
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -84,6 +89,8 @@ type Object struct {
 	Checksum      []byte
 	ChecksumParts int
 	Extents       []volume.Extent
+	ACL           string
+	Tags          []Tag
 }
 
 // BucketInfo is a bucket list entry.
@@ -96,22 +103,26 @@ type bucket struct {
 	created time.Time
 	objects map[string]*Object
 	cors    string
+	acl     string
+	tags    []Tag
 }
 
-// Store is the on-disk index plus the volume it references.
+// Store is the on-disk index plus the volumes it references.
 type Store struct {
 	mu      sync.RWMutex
 	cond    *sync.Cond
-	vol     *volume.Volume
+	vols    *volumeSet
+	vol     *volume.Volume // volume 0; tests read it directly
 	meta    *os.File
 	dir     string
 	buckets map[string]*bucket
 	uploads map[string]*liveUpload
-	// pending maps a WriteNeedle offset to the extent's current location.
-	// GC may move the bytes; CommitObject resolves the caller's offset.
-	pending map[int64]volume.Extent
+	// pending maps a WriteNeedle extent to its current location.
+	// GC may move the bytes; CommitObject and AddPart resolve the caller's extent.
+	pending map[extKey]volume.Extent
 	writing int
 	gen     uint64
+	maxVol  int64
 }
 
 // Open creates the data directory, opens the volume and replays the meta log.
@@ -123,28 +134,29 @@ func Open(dir string) (*Store, error) {
 	if _, err := recoverGC(dir); err != nil {
 		return nil, err
 	}
-	vol, err := volume.Open(filepath.Join(dir, volumeName))
+	vols, err := openVolumeSet(dir)
 	if err != nil {
 		return nil, err
 	}
 	mf, err := os.OpenFile(filepath.Join(dir, metaName), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		_ = vol.Close()
+		_ = vols.Close()
 		return nil, err
 	}
 	s := &Store{
-		vol:     vol,
+		vols:    vols,
+		vol:     vols.files[0],
 		meta:    mf,
 		dir:     dir,
 		buckets: map[string]*bucket{},
 		uploads: map[string]*liveUpload{},
-		pending: map[int64]volume.Extent{},
+		pending: map[extKey]volume.Extent{},
 		gen:     1,
 	}
 	s.cond = sync.NewCond(&s.mu)
 	if err := s.replay(); err != nil {
 		_ = mf.Close()
-		_ = vol.Close()
+		_ = vols.Close()
 		return nil, err
 	}
 	return s, nil
@@ -167,10 +179,11 @@ func (s *Store) Close() error {
 		}
 		s.meta = nil
 	}
-	if s.vol != nil {
-		if e := s.vol.Close(); e != nil && err == nil {
+	if s.vols != nil {
+		if e := s.vols.Close(); e != nil && err == nil {
 			err = e
 		}
+		s.vols = nil
 		s.vol = nil
 	}
 	return err
@@ -220,11 +233,11 @@ type Usage struct {
 	Buckets     int
 }
 
-// Usage reports committed objects and the volume's next append offset.
+// Usage reports committed objects and the sum of volume end offsets.
 func (s *Store) Usage() (Usage, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.vol == nil {
+	if s.vols == nil {
 		return Usage{}, ErrClosed
 	}
 	n := 0
@@ -232,7 +245,7 @@ func (s *Store) Usage() (Usage, error) {
 		n += len(b.objects)
 	}
 	return Usage{
-		VolumeBytes: s.vol.End(),
+		VolumeBytes: s.vols.totalEnd(),
 		Objects:     n,
 		Buckets:     len(s.buckets),
 	}, nil
@@ -284,22 +297,33 @@ func (s *Store) Put(bucket, key, contentType string, r io.Reader) (Object, error
 // The extent stays pending until CommitObject, AddPart, or Abandon.
 func (s *Store) WriteNeedle(r io.Reader, validate func(volume.AppendResult) error) (volume.AppendResult, error) {
 	s.mu.Lock()
-	if s.vol == nil {
+	if s.vols == nil {
 		s.mu.Unlock()
 		return volume.AppendResult{}, ErrClosed
 	}
 	s.writing++
-	vol := s.vol
+	vol, id, err := s.vols.pick()
+	if err != nil {
+		s.writing--
+		if s.writing == 0 {
+			s.cond.Broadcast()
+		}
+		s.mu.Unlock()
+		return volume.AppendResult{}, err
+	}
 	s.mu.Unlock()
 
 	res, err := vol.AppendAndSync(r, validate)
+	if err == nil {
+		res.Extent.Vol = id
+	}
 
 	s.mu.Lock()
 	if err == nil {
 		if s.pending == nil {
-			s.pending = map[int64]volume.Extent{}
+			s.pending = map[extKey]volume.Extent{}
 		}
-		s.pending[res.Extent.Offset] = res.Extent
+		s.pending[keyOf(res.Extent)] = res.Extent
 	}
 	s.writing--
 	if s.writing == 0 {
@@ -313,7 +337,7 @@ func (s *Store) WriteNeedle(r io.Reader, validate func(volume.AppendResult) erro
 // The bytes stay on disk until GC.
 func (s *Store) Abandon(ext volume.Extent) {
 	s.mu.Lock()
-	delete(s.pending, ext.Offset)
+	delete(s.pending, keyOf(ext))
 	s.mu.Unlock()
 }
 
@@ -356,6 +380,14 @@ func (s *Store) commitObjectLocked(bucket string, obj Object) error {
 	if err := checkObjectChecksum(obj); err != nil {
 		return err
 	}
+	if obj.ACL != "" {
+		if _, err := ParseObjectACL(obj.ACL); err != nil {
+			return err
+		}
+	}
+	if err := ValidateTags(obj.Tags, MaxObjectTags); err != nil {
+		return err
+	}
 	return s.appendLocked(putRecord(bucket, obj))
 }
 
@@ -364,6 +396,7 @@ func putRecord(bucket string, obj Object) record {
 	if obj.ChecksumParts > 0 {
 		parts = uint32(obj.ChecksumParts)
 	}
+	tags, _ := encodeTags(obj.Tags)
 	return record{
 		op:          opPut,
 		bucket:      bucket,
@@ -378,6 +411,8 @@ func putRecord(bucket string, obj Object) record {
 		ckType:      obj.ChecksumType,
 		ckSum:       obj.Checksum,
 		ckParts:     parts,
+		acl:         storedACL(obj.ACL),
+		tags:        tags,
 	}
 }
 
@@ -422,7 +457,7 @@ func checkObjectChecksum(obj Object) error {
 func (s *Store) resolvePending(exts []volume.Extent) []volume.Extent {
 	out := append([]volume.Extent(nil), exts...)
 	for i, e := range out {
-		if cur, ok := s.pending[e.Offset]; ok {
+		if cur, ok := s.pending[keyOf(e)]; ok {
 			out[i] = cur
 		}
 	}
@@ -431,7 +466,7 @@ func (s *Store) resolvePending(exts []volume.Extent) []volume.Extent {
 
 func (s *Store) clearPending(exts []volume.Extent) {
 	for _, e := range exts {
-		delete(s.pending, e.Offset)
+		delete(s.pending, keyOf(e))
 	}
 }
 
@@ -462,11 +497,11 @@ func (s *Store) Get(bucket, key string) (Object, io.Reader, error) {
 		s.mu.RUnlock()
 		return Object{}, nil, err
 	}
-	if s.vol == nil {
+	if s.vols == nil {
 		s.mu.RUnlock()
 		return Object{}, nil, ErrClosed
 	}
-	r, err := s.vol.OpenExtents(obj.Extents)
+	r, err := s.vols.OpenExtents(obj.Extents)
 	s.mu.RUnlock()
 	if err != nil {
 		return Object{}, nil, err
@@ -489,11 +524,11 @@ func (s *Store) GetRange(bucket, key string, start, end int64) (Object, io.Reade
 	if end >= obj.Size {
 		end = obj.Size - 1
 	}
-	if s.vol == nil {
+	if s.vols == nil {
 		s.mu.RUnlock()
 		return Object{}, nil, ErrClosed
 	}
-	r, err := s.vol.OpenRange(obj.Extents, start, end-start+1)
+	r, err := s.vols.OpenRange(obj.Extents, start, end-start+1)
 	s.mu.RUnlock()
 	if err != nil {
 		return Object{}, nil, err
@@ -561,7 +596,7 @@ type PartDigest struct {
 // gen must match LookupUpload. A mismatch returns ErrStale.
 func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []PartDigest, error) {
 	s.mu.RLock()
-	if s.vol == nil {
+	if s.vols == nil {
 		s.mu.RUnlock()
 		return PayloadDigest{}, nil, ErrClosed
 	}
@@ -569,7 +604,7 @@ func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []
 		s.mu.RUnlock()
 		return PayloadDigest{}, nil, ErrStale
 	}
-	readers, closer, err := s.vol.OpenEach(exts)
+	readers, closer, err := s.vols.OpenEach(exts)
 	s.mu.RUnlock()
 	if err != nil {
 		return PayloadDigest{}, nil, err
@@ -612,7 +647,7 @@ func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []
 
 func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) {
 	s.mu.RLock()
-	if s.vol == nil {
+	if s.vols == nil {
 		s.mu.RUnlock()
 		return PayloadDigest{}, ErrClosed
 	}
@@ -620,7 +655,7 @@ func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) 
 		s.mu.RUnlock()
 		return PayloadDigest{}, ErrStale
 	}
-	r, err := s.vol.OpenExtents(exts)
+	r, err := s.vols.OpenExtents(exts)
 	s.mu.RUnlock()
 	if err != nil {
 		return PayloadDigest{}, err
@@ -746,6 +781,10 @@ func (s *Store) apply(rec record) {
 			b = &bucket{created: time.Unix(0, rec.mtime).UTC(), objects: map[string]*Object{}}
 			s.buckets[rec.bucket] = b
 		}
+		tags, err := decodeTags(rec.tags)
+		if err != nil {
+			return
+		}
 		b.objects[rec.key] = &Object{
 			Key:           rec.key,
 			ETag:          rec.etag,
@@ -758,6 +797,8 @@ func (s *Store) apply(rec record) {
 			Checksum:      append([]byte(nil), rec.ckSum...),
 			ChecksumParts: int(rec.ckParts),
 			Extents:       append([]volume.Extent(nil), rec.extents...),
+			ACL:           displayACL(rec.acl),
+			Tags:          tags,
 		}
 	case opDelete:
 		if b, ok := s.buckets[rec.bucket]; ok {
@@ -774,6 +815,10 @@ func (s *Store) apply(rec record) {
 		if _, ok := s.uploads[id]; ok {
 			return
 		}
+		tags, err := decodeTags(rec.tags)
+		if err != nil {
+			return
+		}
 		s.uploads[id] = &liveUpload{
 			bucket:  rec.bucket,
 			key:     rec.key,
@@ -781,6 +826,8 @@ func (s *Store) apply(rec record) {
 			created: time.Unix(0, rec.mtime).UTC(),
 			ckAlgo:  rec.ckAlgo,
 			ckType:  rec.ckType,
+			acl:     displayACL(rec.acl),
+			tags:    tags,
 			parts:   map[int]UploadPart{},
 		}
 	case opUploadPart:
@@ -810,6 +857,34 @@ func (s *Store) apply(rec record) {
 		if b, ok := s.buckets[rec.bucket]; ok {
 			b.cors = ""
 		}
+	case opSetObjectACL:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			if o, ok := b.objects[rec.key]; ok {
+				o.ACL = displayACL(rec.contentType)
+			}
+		}
+	case opSetBucketACL:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.acl = displayACL(rec.contentType)
+		}
+	case opSetObjectTag:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			if o, ok := b.objects[rec.key]; ok {
+				tags, err := decodeTags(rec.contentType)
+				if err != nil {
+					return
+				}
+				o.Tags = tags
+			}
+		}
+	case opSetBucketTag:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			tags, err := decodeTags(rec.contentType)
+			if err != nil {
+				return
+			}
+			b.tags = tags
+		}
 	}
 }
 
@@ -817,6 +892,7 @@ func cloneObj(o *Object) Object {
 	cp := *o
 	cp.Extents = append([]volume.Extent(nil), o.Extents...)
 	cp.Checksum = append([]byte(nil), o.Checksum...)
+	cp.Tags = cloneTags(o.Tags)
 	return cp
 }
 

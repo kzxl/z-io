@@ -189,7 +189,7 @@ func TestGCKeepsUploadAndCrashOrphan(t *testing.T) {
 	if _, err := st.Put("bkt", "keep", "", strings.NewReader("kept-body")); err != nil {
 		t.Fatal(err)
 	}
-	id, err := st.CreateUpload("bkt", "big", "application/octet-stream", "", "")
+	id, err := st.CreateUpload("bkt", "big", "application/octet-stream", "", "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

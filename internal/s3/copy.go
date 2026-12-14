@@ -46,6 +46,27 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 		h.writeErr(w, r, err)
 		return
 	}
+	acl, err := meta.ParseObjectACL(r.Header.Get("X-Amz-Acl"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	tagReplace, err := taggingDirective(r.Header.Get("X-Amz-Tagging-Directive"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	var tags []meta.Tag
+	if tagReplace {
+		tags, err = parseAmzTagging(r.Header.Get("X-Amz-Tagging"), meta.MaxObjectTags)
+		if err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
+	} else if strings.TrimSpace(r.Header.Get("X-Amz-Tagging")) != "" {
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "x-amz-tagging requires x-amz-tagging-directive REPLACE.")
+		return
+	}
 	ck, err := parseChecksum(r, scopeObject)
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -69,7 +90,14 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	}
 	ctype := r.Header.Get("Content-Type")
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
-	obj, err := h.store.CopyObject(bucket, key, srcBucket, srcKey, ctype, replace, ck.persisted())
+	obj, err := h.store.CopyObject(bucket, key, srcBucket, srcKey, meta.CopySpec{
+		ContentType: ctype,
+		ReplaceMeta: replace,
+		Checksum:    ck.persisted(),
+		ACL:         acl,
+		ReplaceTags: tagReplace,
+		Tags:        tags,
+	})
 	if err != nil {
 		h.writeErr(w, r, err)
 		return

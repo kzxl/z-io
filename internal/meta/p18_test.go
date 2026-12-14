@@ -18,10 +18,10 @@ func TestCORSAndUploadChecksumSurvive(t *testing.T) {
 	if err := st.PutCORS("bkt", doc); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.CreateUpload("bkt", "k", "text/plain", "CRC64NVME", "COMPOSITE"); err == nil {
+	if _, err := st.CreateUpload("bkt", "k", "text/plain", "CRC64NVME", "COMPOSITE", "", nil); err == nil {
 		t.Fatal("crc64 composite accepted")
 	}
-	id, err := st.CreateUpload("bkt", "k", "text/plain", "SHA1", "COMPOSITE")
+	id, err := st.CreateUpload("bkt", "k", "text/plain", "SHA1", "COMPOSITE", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

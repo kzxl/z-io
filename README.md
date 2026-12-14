@@ -1,6 +1,6 @@
 # z-io
 
-Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names. P1.6 checks CRC32, CRC32C, and SHA-256 checksums, adds CORS, and aborts incomplete multipart uploads after a TTL. P1.7 lists in-progress multipart uploads, accepts composite multipart checksums, and returns a stored checksum on GetObject and HeadObject. P1.8 adds per-bucket CORS, SHA-1 and CRC64NVME checksums, and remembers a multipart checksum algorithm.
+Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names. P1.6 checks CRC32, CRC32C, and SHA-256 checksums, adds CORS, and aborts incomplete multipart uploads after a TTL. P1.7 lists in-progress multipart uploads, accepts composite multipart checksums, and returns a stored checksum on GetObject and HeadObject. P1.8 adds per-bucket CORS, SHA-1 and CRC64NVME checksums, and remembers a multipart checksum algorithm. P1.9 rotates volume files at a size limit, stores canned ACLs, and stores object and bucket tags.
 
 Independent project: not affiliated with, endorsed by, or a product of Amazon or MinIO. "S3" and "Amazon S3" are trademarks of Amazon. z-io does not use those parties' logos or trade names.
 
@@ -59,24 +59,31 @@ Vietnamese summary: [README.vi.md](README.vi.md).
 - **SHA-1 and CRC64NVME**: same write check, stored value, response echo, and Get/Head retrieval as CRC32, CRC32C, and SHA-256. Retrieval still requires `x-amz-checksum-mode: ENABLED`. SHA-1 accepts `FULL_OBJECT` and `COMPOSITE`. CRC64NVME is `FULL_OBJECT` only. A composite type or `base64-N` value for CRC64NVME is `InvalidRequest`.
 - **Multipart checksum algorithm**: CreateMultipartUpload stores `x-amz-checksum-algorithm` and `x-amz-checksum-type` when the client sends an algorithm. The default type is `COMPOSITE`, or `FULL_OBJECT` for CRC64NVME. The response repeats both headers. Each UploadPart must include that algorithm's checksum. ListParts returns the upload algorithm and each stored part checksum. ListMultipartUploads includes the algorithm. CompleteMultipartUpload uses the stored algorithm when the complete request omits one, and rejects a different algorithm or type.
 
+## P1.9
+
+- **Multi-volume**: `-volume-max-size` (bytes, or a `K`/`M`/`G` or `KiB`/`MiB`/`GiB` suffix; `0` disables) opens a new append-only file when the active volume has reached that end offset and already holds a needle. Volume 0 stays `volume.dat`. Later files are `volume-000001.dat`, `volume-000002.dat`, and so on. A needle is not split, so one append can finish past the limit. The meta record stores volume id, offset, and length. Get, Head, Range, CopyObject, multipart, checksums, and GC read across those files. GC compacts each volume that has an orphan needle or a torn tail and leaves the others in place. `gc.phase` still rolls back or forward every volume file that was being swapped.
+- **ACL**: canned ACLs on PutObject, CreateBucket, `PUT ?acl`, and `GET ?acl` for the bucket and the object. Object values: `private` (default), `public-read`, `public-read-write`, `authenticated-read`, `bucket-owner-read`, `bucket-owner-full-control`, `aws-exec-read`. Bucket values use `log-delivery-write` instead of `aws-exec-read`. `public-read` and `public-read-write` allow anonymous GET and HEAD of that object. On a bucket they allow anonymous ListObjects and HeadBucket. Writes still require SigV4, including when the canned ACL is `public-read-write`. A request that presents a signature is checked; a bad signature is rejected even if the ACL would allow an anonymous read. CopyObject uses `x-amz-acl` or `private`. The value survives restart and GC. GetObjectAcl and GetBucketAcl also return `x-amz-acl`.
+- **Tagging**: `PUT`, `GET`, and `DELETE ?tagging` on an object (at most 10 tags) and a bucket (at most 50). Put requires `Content-MD5`. PutObject and CreateMultipartUpload accept `x-amz-tagging` as `key=value` pairs joined by `&`. CopyObject follows `x-amz-tagging-directive`: `COPY` (default) or `REPLACE`. A later PutObject replaces tags. Tags survive restart and GC.
+
+Versioning is not in this release. Version ids and delete markers would change Get, Delete, List, and GC for every object, so that work stays a later batch.
+
 CreateBucket, HeadBucket, DeleteBucket, ListBuckets, and GetBucketLocation were already enough for a basic path-style client. `scripts/zprobe` writes ZProbe loadtest JSON (unsigned 403, presigned GET soak, SlowDown, PUT overwrite, Range). Presigns expire after one hour. ZProbe does not sign requests itself.
 
 ## Non-goals
 
-Not implemented: erasure coding, replica clusters, a full IAM or bucket-policy language, versioning, lifecycle, SSE-KMS, object lock, S3 Select, and transparent compression.
-
-Also not implemented: multiple volumes, ACL, and tagging.
+Not implemented: erasure coding, replica clusters, a full IAM or bucket-policy language, versioning, lifecycle, SSE-KMS, object lock, S3 Select, and transparent compression. Grant lists other than a canned ACL are not stored. Anonymous writes are not accepted.
 
 ## Disk layout
 
 Not one file per object.
 
-- `volume.dat` — append-only needles: 32-byte header (magic, CRC32, size) plus payload.
-- `meta.log` — metadata journal (objects and multipart) plus an in-memory index rebuilt by replay.
+- `volume.dat` — volume 0, append-only needles: 32-byte header (magic, CRC32, size) plus payload.
+- `volume-000001.dat`, `volume-000002.dat`, … — later volumes when `-volume-max-size` rotates. Each needle is stored as volume id, offset, and length.
+- `meta.log` — metadata journal (objects, ACLs, tags, and multipart) plus an in-memory index rebuilt by replay.
 
 Commit order of a successful PUT: write needle → fsync volume → append meta → fsync meta → 200. A crash before the meta record is durable means Get does not see the object, so the server does not return a truncated body. That needle stays orphaned until `Store.GC`.
 
-GC writes `volume.dat.new` and `meta.log.new`, then renames through `gc.phase` (`vol`, then `meta`) so a crash mid-swap rolls back or rolls forward on Open. After a successful GC, only the two primary files remain.
+GC writes a `.new` file for each volume it compacts, plus `meta.log.new`, then renames through `gc.phase` (`vol`, then `meta`) so a crash mid-swap rolls back or rolls forward on Open. Volumes with no orphans are left in place. After a successful GC, the `.new`, `.bak`, and phase files are gone.
 
 ## Run
 
@@ -86,9 +93,9 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 `zioadmin` / `zioadmin-secret` are demo keys only. Do not use them for real data.
 
-Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`.
+Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`, `ZIO_VOLUME_MAX_SIZE`.
 
-Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited), GC interval `0` (no background GC), upload TTL `0` (incomplete uploads are kept), virtual-host auto, CORS `permissive`. Data directory and both keys are required.
+Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited), GC interval `0` (no background GC), upload TTL `0` (incomplete uploads are kept), virtual-host auto, CORS `permissive`, volume max size `0` (keep appending to the active volume). Data directory and both keys are required.
 
 ```powershell
 go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
@@ -104,7 +111,7 @@ Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force
 go test ./...
 ```
 
-Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, checksum headers (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), composite multipart checksums, checksum retrieval, ListParts (including part checksums), ListMultipartUploads, process-wide and per-bucket CORS, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, upload TTL plus GC, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host (including a dotted bucket), multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
+Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, checksum headers (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), composite multipart checksums, checksum retrieval, ListParts (including part checksums), ListMultipartUploads, process-wide and per-bucket CORS, needles, meta, GC (including `POST /zio/v1/gc` and compaction across more than one volume), multipart ETag, the 5 MiB part minimum, upload TTL plus GC, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host (including a dotted bucket), canned ACLs (anonymous GET/HEAD/List for `public-read`, SigV4 otherwise), object and bucket tagging, CopyObject tag directive, multipart across restart and across volume files, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
 
 ```powershell
 go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed

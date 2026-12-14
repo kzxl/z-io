@@ -97,6 +97,15 @@ func (v *Volume) End() int64 {
 	return v.end
 }
 
+// HasPayload reports whether the file contains at least one needle.
+// A volume that only has the file header is not full, so rotation will not
+// skip an empty file when the configured max size is smaller than the header.
+func (v *Volume) HasPayload() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.end > int64(len(fileMagic))
+}
+
 // AppendAndSync streams r into a new needle and fsyncs the volume.
 // validate runs before the fsync and must not call back into Volume.
 // A failing read or validate truncates the tail so the needle is not published.

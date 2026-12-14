@@ -42,59 +42,106 @@ func (s *Store) GC() (GCStats, error) {
 }
 
 func (s *Store) gcLocked() (GCStats, error) {
-	before := s.vol.End()
-	needles, covered, end, err := s.vol.Scan()
-	if err != nil {
-		return GCStats{}, err
+	if s.vols == nil {
+		return GCStats{}, ErrClosed
 	}
+	before := s.vols.totalEnd()
 	live, err := s.liveExtents()
 	if err != nil {
 		return GCStats{}, err
 	}
-	orphans := 0
-	seen := map[int64]struct{}{}
-	for _, n := range needles {
-		if _, ok := live[n.Offset]; !ok {
-			orphans++
-			continue
-		}
-		if live[n.Offset].Size != n.Size {
-			return GCStats{}, fmt.Errorf("meta: live extent %d size mismatch", n.Offset)
-		}
-		seen[n.Offset] = struct{}{}
+	type volScan struct {
+		id      uint32
+		needles []volume.Extent
+		covered int64
+		end     int64
+		orphans int
+		dirty   bool
 	}
-	for off := range live {
-		if _, ok := seen[off]; !ok {
-			return GCStats{}, fmt.Errorf("meta: live extent %d is not in the volume", off)
+	scans := make([]volScan, 0, len(s.vols.files))
+	seen := map[extKey]struct{}{}
+	totalNeedles := 0
+	totalOrphans := 0
+	for id := uint32(0); id < uint32(len(s.vols.files)); id++ {
+		needles, covered, end, err := s.vols.files[id].Scan()
+		if err != nil {
+			return GCStats{}, err
+		}
+		orphans := 0
+		for i := range needles {
+			needles[i].Vol = id
+			k := keyOf(needles[i])
+			got, ok := live[k]
+			if !ok {
+				orphans++
+				continue
+			}
+			if got.Size != needles[i].Size || got.Vol != id {
+				return GCStats{}, fmt.Errorf("meta: live extent %d:%d size mismatch", id, needles[i].Offset)
+			}
+			seen[k] = struct{}{}
+		}
+		scans = append(scans, volScan{
+			id: id, needles: needles, covered: covered, end: end,
+			orphans: orphans, dirty: orphans > 0 || covered != end,
+		})
+		totalNeedles += len(needles)
+		totalOrphans += orphans
+	}
+	for k := range live {
+		if _, ok := seen[k]; !ok {
+			return GCStats{}, fmt.Errorf("meta: live extent %d:%d is not in a volume", k.vol, k.off)
 		}
 	}
 	stats := GCStats{
-		Needles: len(needles),
+		Needles: totalNeedles,
 		Live:    len(live),
-		Orphans: orphans,
+		Orphans: totalOrphans,
 		Before:  before,
 		After:   before,
 	}
-	if orphans == 0 && covered == end {
+	dirty := false
+	for _, sc := range scans {
+		if sc.dirty {
+			dirty = true
+			break
+		}
+	}
+	if !dirty {
 		return stats, nil
 	}
 
-	order := make([]volume.Extent, 0, len(live))
-	for _, ext := range live {
-		order = append(order, ext)
-	}
-	sort.Slice(order, func(i, j int) bool { return order[i].Offset < order[j].Offset })
-
-	mapping, err := s.compactVolume(order)
-	if err != nil {
-		s.removeNew()
-		return GCStats{}, err
+	mapping := make(map[extKey]volume.Extent, len(live))
+	var changed []uint32
+	for _, sc := range scans {
+		order := make([]volume.Extent, 0)
+		for _, n := range sc.needles {
+			if _, ok := live[keyOf(n)]; ok {
+				order = append(order, n)
+			}
+		}
+		sort.Slice(order, func(i, j int) bool { return order[i].Offset < order[j].Offset })
+		if !sc.dirty {
+			for _, e := range order {
+				mapping[keyOf(e)] = e
+			}
+			continue
+		}
+		m, err := s.compactVolume(sc.id, order)
+		if err != nil {
+			s.removeNew()
+			return GCStats{}, err
+		}
+		for k, v := range m {
+			mapping[k] = v
+		}
+		changed = append(changed, sc.id)
 	}
 	if err := s.writeSnapshot(mapping); err != nil {
 		s.removeNew()
 		return GCStats{}, err
 	}
-	advanced, swapErr := s.swapFiles()
+	advanced, swapErr := s.swapFiles(changed)
 	if swapErr != nil && !advanced {
 		if recErr := s.reopenLocked(); recErr != nil {
 			return GCStats{}, fmt.Errorf("meta: gc swap: %w (reopen: %v)", swapErr, recErr)
@@ -102,12 +149,12 @@ func (s *Store) gcLocked() (GCStats, error) {
 		return GCStats{}, swapErr
 	}
 	if advanced {
-		next := make(map[int64]volume.Extent, len(s.pending))
+		next := make(map[extKey]volume.Extent, len(s.pending))
 		for orig, cur := range s.pending {
-			neu, ok := mapping[cur.Offset]
+			neu, ok := mapping[keyOf(cur)]
 			if !ok {
 				_ = s.reopenLocked()
-				return GCStats{}, fmt.Errorf("meta: pending extent %d missing after gc", cur.Offset)
+				return GCStats{}, fmt.Errorf("meta: pending extent %d:%d missing after gc", cur.Vol, cur.Offset)
 			}
 			next[orig] = neu
 		}
@@ -122,8 +169,8 @@ func (s *Store) gcLocked() (GCStats, error) {
 	if advanced {
 		s.gen++
 	}
-	if s.vol != nil {
-		stats.After = s.vol.End()
+	if s.vols != nil {
+		stats.After = s.vols.totalEnd()
 	}
 	stats.Reclaimed = stats.Before - stats.After
 	if stats.Reclaimed < 0 {
@@ -132,13 +179,14 @@ func (s *Store) gcLocked() (GCStats, error) {
 	return stats, nil
 }
 
-func (s *Store) liveExtents() (map[int64]volume.Extent, error) {
-	live := map[int64]volume.Extent{}
+func (s *Store) liveExtents() (map[extKey]volume.Extent, error) {
+	live := map[extKey]volume.Extent{}
 	add := func(e volume.Extent) error {
-		if cur, ok := live[e.Offset]; ok && cur != e {
-			return fmt.Errorf("meta: conflicting extent at %d", e.Offset)
+		k := keyOf(e)
+		if cur, ok := live[k]; ok && cur != e {
+			return fmt.Errorf("meta: conflicting extent at %d:%d", e.Vol, e.Offset)
 		}
-		live[e.Offset] = e
+		live[k] = e
 		return nil
 	}
 	for _, b := range s.buckets {
@@ -165,17 +213,21 @@ func (s *Store) liveExtents() (map[int64]volume.Extent, error) {
 	return live, nil
 }
 
-func (s *Store) compactVolume(order []volume.Extent) (map[int64]volume.Extent, error) {
-	path := filepath.Join(s.dir, volumeName+".new")
+func (s *Store) compactVolume(id uint32, order []volume.Extent) (map[extKey]volume.Extent, error) {
+	src, err := s.vols.file(id)
+	if err != nil {
+		return nil, err
+	}
+	path := volumePath(s.dir, id) + ".new"
 	_ = os.Remove(path)
 	nv, err := volume.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer nv.Close()
-	mapping := make(map[int64]volume.Extent, len(order))
+	mapping := make(map[extKey]volume.Extent, len(order))
 	for _, ext := range order {
-		r, err := s.vol.NewReader(ext)
+		r, err := src.NewReader(ext)
 		if err != nil {
 			return nil, err
 		}
@@ -187,12 +239,13 @@ func (s *Store) compactVolume(order []volume.Extent) (map[int64]volume.Extent, e
 		if res.Size != ext.Size {
 			return nil, fmt.Errorf("meta: compacted size mismatch")
 		}
-		mapping[ext.Offset] = res.Extent
+		res.Extent.Vol = id
+		mapping[keyOf(ext)] = res.Extent
 	}
 	return mapping, nil
 }
 
-func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
+func (s *Store) writeSnapshot(mapping map[extKey]volume.Extent) error {
 	path := filepath.Join(s.dir, metaName+".new")
 	_ = os.Remove(path)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
@@ -245,6 +298,30 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 				return err
 			}
 		}
+		if storedACL(b.acl) != "" {
+			if err := write(record{
+				op:          opSetBucketACL,
+				bucket:      name,
+				contentType: storedACL(b.acl),
+				mtime:       b.created.UnixNano(),
+			}); err != nil {
+				return err
+			}
+		}
+		if len(b.tags) > 0 {
+			enc, err := encodeTags(b.tags)
+			if err != nil {
+				return err
+			}
+			if err := write(record{
+				op:          opSetBucketTag,
+				bucket:      name,
+				contentType: enc,
+				mtime:       b.created.UnixNano(),
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	ids := make([]string, 0, len(s.uploads))
 	for id := range s.uploads {
@@ -257,6 +334,10 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 		if created.IsZero() {
 			created = time.Now().UTC()
 		}
+		tagEnc, err := encodeTags(up.tags)
+		if err != nil {
+			return err
+		}
 		if err := write(record{
 			op:          opUploadCreate,
 			bucket:      up.bucket,
@@ -266,6 +347,8 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 			mtime:       created.UnixNano(),
 			ckAlgo:      up.ckAlgo,
 			ckType:      up.ckType,
+			acl:         storedACL(up.acl),
+			tags:        tagEnc,
 		}); err != nil {
 			return err
 		}
@@ -303,12 +386,12 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 	return f.Sync()
 }
 
-func mapExtents(exts []volume.Extent, mapping map[int64]volume.Extent) ([]volume.Extent, error) {
+func mapExtents(exts []volume.Extent, mapping map[extKey]volume.Extent) ([]volume.Extent, error) {
 	out := make([]volume.Extent, len(exts))
 	for i, e := range exts {
-		neu, ok := mapping[e.Offset]
-		if !ok || neu.Size != e.Size {
-			return nil, fmt.Errorf("meta: gc missing extent %d", e.Offset)
+		neu, ok := mapping[keyOf(e)]
+		if !ok || neu.Size != e.Size || neu.Vol != e.Vol {
+			return nil, fmt.Errorf("meta: gc missing extent %d:%d", e.Vol, e.Offset)
 		}
 		out[i] = neu
 	}
@@ -316,54 +399,74 @@ func mapExtents(exts []volume.Extent, mapping map[int64]volume.Extent) ([]volume
 }
 
 func (s *Store) removeNew() {
-	_ = os.Remove(filepath.Join(s.dir, volumeName+".new"))
-	_ = os.Remove(filepath.Join(s.dir, metaName+".new"))
+	for _, p := range volumePaths(s.dir) {
+		removeQuiet(p + ".new")
+	}
+	removeQuiet(filepath.Join(s.dir, metaName+".new"))
 }
 
-func (s *Store) swapFiles() (bool, error) {
+func (s *Store) swapFiles(changed []uint32) (bool, error) {
 	if err := writePhase(s.dir, phaseVol); err != nil {
 		return false, err
 	}
-	if err := s.meta.Close(); err != nil {
-		return false, err
+	if s.meta != nil {
+		if err := s.meta.Close(); err != nil {
+			return false, err
+		}
+		s.meta = nil
 	}
-	s.meta = nil
-	if err := s.vol.Close(); err != nil {
-		return false, err
+	if s.vols != nil {
+		if err := s.vols.Close(); err != nil {
+			return false, err
+		}
+		s.vols = nil
+		s.vol = nil
 	}
-	s.vol = nil
 
-	volPath := filepath.Join(s.dir, volumeName)
-	metaPath := filepath.Join(s.dir, metaName)
-	if err := moveAside(volPath); err != nil {
-		_, _ = recoverGC(s.dir)
-		return false, err
+	for _, id := range changed {
+		if err := moveAside(volumePath(s.dir, id)); err != nil {
+			_, _ = recoverGC(s.dir)
+			return false, err
+		}
 	}
 	if err := writePhase(s.dir, phaseMeta); err != nil {
 		_, _ = recoverGC(s.dir)
 		return false, err
 	}
+	metaPath := filepath.Join(s.dir, metaName)
 	if err := moveAside(metaPath); err != nil {
 		advanced, _ := recoverGC(s.dir)
 		return advanced, err
 	}
-	_ = os.Remove(volPath + ".bak")
+	for _, id := range changed {
+		_ = os.Remove(volumePath(s.dir, id) + ".bak")
+	}
 	_ = os.Remove(metaPath + ".bak")
 	_ = os.Remove(filepath.Join(s.dir, gcPhase))
 	return true, nil
 }
 
 func (s *Store) reopenLocked() error {
-	vol, err := volume.Open(filepath.Join(s.dir, volumeName))
+	if s.vols != nil {
+		_ = s.vols.Close()
+		s.vols = nil
+		s.vol = nil
+	}
+	vols, err := openVolumeSet(s.dir)
 	if err != nil {
 		return err
 	}
+	vols.max = s.maxVol
 	mf, err := os.OpenFile(filepath.Join(s.dir, metaName), os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		_ = vol.Close()
+		_ = vols.Close()
 		return err
 	}
-	s.vol = vol
+	if s.meta != nil {
+		_ = s.meta.Close()
+	}
+	s.vols = vols
+	s.vol = vols.files[0]
 	s.meta = mf
 	s.buckets = map[string]*bucket{}
 	s.uploads = map[string]*liveUpload{}
@@ -442,24 +545,28 @@ func recoverGC(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	vol := filepath.Join(dir, volumeName)
+	vols := volumePaths(dir)
 	meta := filepath.Join(dir, metaName)
 	switch phase {
 	case "":
-		if err := restoreIfMissing(vol); err != nil {
-			return false, err
+		for _, vol := range vols {
+			if err := restoreIfMissing(vol); err != nil {
+				return false, err
+			}
+			removeQuiet(vol + ".new")
+			removeQuiet(vol + ".bak")
 		}
 		if err := restoreIfMissing(meta); err != nil {
 			return false, err
 		}
-		removeQuiet(vol + ".new")
 		removeQuiet(meta + ".new")
-		removeQuiet(vol + ".bak")
 		removeQuiet(meta + ".bak")
 		return false, nil
 	case phaseVol:
-		if err := rollbackPair(vol); err != nil {
-			return false, err
+		for _, vol := range vols {
+			if err := rollbackPair(vol); err != nil {
+				return false, err
+			}
 		}
 		if err := rollbackPair(meta); err != nil {
 			return false, err
@@ -467,15 +574,17 @@ func recoverGC(dir string) (bool, error) {
 		removeQuiet(filepath.Join(dir, gcPhase))
 		return false, nil
 	case phaseMeta:
-		if err := finishPair(vol); err != nil {
-			return false, err
+		for _, vol := range vols {
+			if err := finishPair(vol); err != nil {
+				return false, err
+			}
+			removeQuiet(vol + ".bak")
+			removeQuiet(vol + ".new")
 		}
 		if err := finishPair(meta); err != nil {
 			return false, err
 		}
-		removeQuiet(vol + ".bak")
 		removeQuiet(meta + ".bak")
-		removeQuiet(vol + ".new")
 		removeQuiet(meta + ".new")
 		removeQuiet(filepath.Join(dir, gcPhase))
 		return true, nil

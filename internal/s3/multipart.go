@@ -67,12 +67,22 @@ func (h *Handler) createMultipart(w http.ResponseWriter, r *http.Request, bucket
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
+	acl, err := meta.ParseObjectACL(r.Header.Get("X-Amz-Acl"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	tags, err := parseAmzTagging(r.Header.Get("X-Amz-Tagging"), meta.MaxObjectTags)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	algo, typ, err := uploadChecksumSpec(r)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
-	id, err := h.store.CreateUpload(bucket, key, ctype, algo, typ)
+	id, err := h.store.CreateUpload(bucket, key, ctype, algo, typ, acl, tags)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -255,6 +265,8 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			ContentType: up.ContentType,
 			CRC32:       dig.CRC32,
 			Extents:     exts,
+			ACL:         up.ACL,
+			Tags:        up.Tags,
 		}
 		applyObjectChecksum(&obj, ck.persisted())
 		if err := h.store.CommitUpload(bucket, obj, uploadID, up.Gen); err != nil {

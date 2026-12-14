@@ -31,6 +31,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("open data: %v", err)
 	}
+	if err := st.SetVolumeMaxSize(cfg.VolumeMax); err != nil {
+		_ = st.Close()
+		log.Fatalf("volume max size: %v", err)
+	}
 	h := s3.New(st, sigv4.Credentials{
 		AccessKey: cfg.AccessKey,
 		SecretKey: cfg.SecretKey,

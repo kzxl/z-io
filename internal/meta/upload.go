@@ -28,6 +28,8 @@ type Upload struct {
 	Created      time.Time
 	ChecksumAlgo string
 	ChecksumType string
+	ACL          string
+	Tags         []Tag
 	Parts        map[int]UploadPart
 	Gen          uint64
 }
@@ -39,13 +41,15 @@ type liveUpload struct {
 	created time.Time
 	ckAlgo  string
 	ckType  string
+	acl     string
+	tags    []Tag
 	parts   map[int]UploadPart
 }
 
 // CreateUpload records a multipart upload. The id survives process restart.
 // ckAlgo and ckType are the checksum declared on CreateMultipartUpload.
 // Both are empty when the client did not send an algorithm.
-func (s *Store) CreateUpload(bucket, key, contentType, ckAlgo, ckType string) (string, error) {
+func (s *Store) CreateUpload(bucket, key, contentType, ckAlgo, ckType, acl string, tags []Tag) (string, error) {
 	if !ValidBucket(bucket) || !ValidKey(key) {
 		return "", ErrInvalidName
 	}
@@ -54,6 +58,17 @@ func (s *Store) CreateUpload(bucket, key, contentType, ckAlgo, ckType string) (s
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
+	}
+	acl, err := ParseObjectACL(acl)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateTags(tags, MaxObjectTags); err != nil {
+		return "", err
+	}
+	tagEnc, err := encodeTags(tags)
+	if err != nil {
+		return "", err
 	}
 	if err := validateUploadChecksum(ckAlgo, ckType); err != nil {
 		return "", err
@@ -79,6 +94,8 @@ func (s *Store) CreateUpload(bucket, key, contentType, ckAlgo, ckType string) (s
 		mtime:       time.Now().UnixNano(),
 		ckAlgo:      ckAlgo,
 		ckType:      ckType,
+		acl:         storedACL(acl),
+		tags:        tagEnc,
 	}); err != nil {
 		return "", err
 	}
@@ -98,7 +115,7 @@ func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int6
 		return ErrNoUpload
 	}
 	cur := ext
-	if moved, ok := s.pending[ext.Offset]; ok {
+	if moved, ok := s.pending[keyOf(ext)]; ok {
 		cur = moved
 	}
 	if cur.Size != size {
@@ -121,7 +138,7 @@ func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int6
 	}); err != nil {
 		return err
 	}
-	delete(s.pending, ext.Offset)
+	delete(s.pending, keyOf(ext))
 	return nil
 }
 
@@ -146,6 +163,8 @@ func (s *Store) LookupUpload(bucket, key, id string) (Upload, error) {
 		Created:      up.created,
 		ChecksumAlgo: up.ckAlgo,
 		ChecksumType: up.ckType,
+		ACL:          displayACL(up.acl),
+		Tags:         cloneTags(up.tags),
 		Parts:        parts,
 		Gen:          s.gen,
 	}, nil
@@ -256,12 +275,33 @@ func (s *Store) CommitUpload(bucket string, obj Object, uploadID string, gen uin
 	return s.dropUploadLocked(bucket, obj.Key, uploadID)
 }
 
+// CopySpec controls metadata, ACL, and tags on CopyObject.
+// ReplaceTags false copies the source tags. ACL empty means private.
+type CopySpec struct {
+	ContentType string
+	ReplaceMeta bool
+	Checksum    *ObjectChecksum
+	ACL         string
+	ReplaceTags bool
+	Tags        []Tag
+}
+
 // CopyObject commits dst as a new name for the source bytes.
-// Extents are shared, so the ETag is unchanged. replace uses contentType;
-// otherwise the source content type is kept.
-func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType string, replace bool, ck *ObjectChecksum) (Object, error) {
+// Extents are shared, so the ETag is unchanged. ReplaceMeta uses ContentType;
+// otherwise the source content type is kept. Tags are copied unless ReplaceTags
+// is set. The destination ACL is spec.ACL, or private when that is empty.
+func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey string, spec CopySpec) (Object, error) {
 	if !ValidBucket(dstBucket) || !ValidKey(dstKey) {
 		return Object{}, ErrInvalidName
+	}
+	acl, err := ParseObjectACL(spec.ACL)
+	if err != nil {
+		return Object{}, err
+	}
+	if spec.ReplaceTags {
+		if err := ValidateTags(spec.Tags, MaxObjectTags); err != nil {
+			return Object{}, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -275,13 +315,16 @@ func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType str
 	obj := src
 	obj.Key = dstKey
 	obj.ModTime = time.Now().UTC()
-	if ck != nil {
-		obj.ChecksumAlgo = ck.Algo
-		obj.ChecksumType = ck.Type
-		obj.Checksum = append([]byte(nil), ck.Sum...)
-		obj.ChecksumParts = ck.Parts
+	obj.Tags = cloneTags(src.Tags)
+	obj.ACL = acl
+	if spec.Checksum != nil {
+		obj.ChecksumAlgo = spec.Checksum.Algo
+		obj.ChecksumType = spec.Checksum.Type
+		obj.Checksum = append([]byte(nil), spec.Checksum.Sum...)
+		obj.ChecksumParts = spec.Checksum.Parts
 	}
-	if replace {
+	if spec.ReplaceMeta {
+		contentType := spec.ContentType
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
@@ -289,6 +332,9 @@ func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType str
 			return Object{}, ErrInvalidName
 		}
 		obj.ContentType = contentType
+	}
+	if spec.ReplaceTags {
+		obj.Tags = cloneTags(spec.Tags)
 	}
 	if err := s.commitObjectLocked(dstBucket, obj); err != nil {
 		return Object{}, err

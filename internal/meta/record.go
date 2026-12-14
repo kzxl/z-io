@@ -19,6 +19,10 @@ const (
 	opUploadDrop   byte = 7
 	opPutCORS      byte = 8
 	opDeleteCORS   byte = 9
+	opSetObjectACL byte = 10
+	opSetBucketACL byte = 11
+	opSetObjectTag byte = 12
+	opSetBucketTag byte = 13
 
 	maxRecord = 1 << 20
 )
@@ -39,6 +43,9 @@ type record struct {
 	ckType  string
 	ckSum   []byte
 	ckParts uint32
+	// acl and tags are set on v4 records. Empty acl means private.
+	acl  string
+	tags string
 }
 
 func encodeFrame(rec record) ([]byte, error) {
@@ -56,11 +63,27 @@ func encodeFrame(rec record) ([]byte, error) {
 	return frame, nil
 }
 
-func encodeRecord(rec record) ([]byte, error) {
-	ver := byte(2)
-	if rec.ckAlgo != "" {
-		ver = 3
+func recordVer(rec record) byte {
+	if rec.acl != "" || rec.tags != "" || extentsHaveVol(rec.extents) {
+		return 4
 	}
+	if rec.ckAlgo != "" {
+		return 3
+	}
+	return 2
+}
+
+func extentsHaveVol(exts []volume.Extent) bool {
+	for _, e := range exts {
+		if e.Vol != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeRecord(rec record) ([]byte, error) {
+	ver := recordVer(rec)
 	var b bytes.Buffer
 	b.WriteByte(ver)
 	b.WriteByte(rec.op)
@@ -100,7 +123,14 @@ func encodeRecord(rec record) ([]byte, error) {
 		binary.LittleEndian.PutUint64(num[:], uint64(e.Size))
 		_, _ = b.Write(num[:])
 	}
-	if ver == 3 {
+	if ver == 3 || ver == 4 {
+		if ver == 4 {
+			var vol [4]byte
+			for _, e := range rec.extents {
+				binary.LittleEndian.PutUint32(vol[:], e.Vol)
+				_, _ = b.Write(vol[:])
+			}
+		}
 		if err := writeStr(&b, rec.ckAlgo); err != nil {
 			return nil, err
 		}
@@ -112,12 +142,20 @@ func encodeRecord(rec record) ([]byte, error) {
 		}
 		binary.LittleEndian.PutUint32(crc[:], rec.ckParts)
 		_, _ = b.Write(crc[:])
+		if ver == 4 {
+			if err := writeStr(&b, rec.acl); err != nil {
+				return nil, err
+			}
+			if err := writeStr(&b, rec.tags); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return b.Bytes(), nil
 }
 
 func decodeRecord(p []byte) (record, error) {
-	if len(p) < 4 || (p[0] != 1 && p[0] != 2 && p[0] != 3) {
+	if len(p) < 4 || (p[0] != 1 && p[0] != 2 && p[0] != 3 && p[0] != 4) {
 		return record{}, errors.New("meta: bad record")
 	}
 	ver := p[0]
@@ -168,7 +206,16 @@ func decodeRecord(p []byte) (record, error) {
 			p = p[16:]
 		}
 	}
-	if ver >= 3 {
+	if ver == 4 {
+		if len(p) < n*4 {
+			return record{}, errors.New("meta: bad extents")
+		}
+		for i := 0; i < n; i++ {
+			rec.extents[i].Vol = binary.LittleEndian.Uint32(p[:4])
+			p = p[4:]
+		}
+	}
+	if ver == 3 || ver == 4 {
 		var sum string
 		if rec.ckAlgo, p, err = readStr(p); err != nil {
 			return record{}, err
@@ -180,10 +227,27 @@ func decodeRecord(p []byte) (record, error) {
 			return record{}, err
 		}
 		rec.ckSum = []byte(sum)
-		if len(p) != 4 {
+		if len(p) < 4 {
 			return record{}, errors.New("meta: bad checksum")
 		}
-		rec.ckParts = binary.LittleEndian.Uint32(p)
+		rec.ckParts = binary.LittleEndian.Uint32(p[:4])
+		p = p[4:]
+		if ver == 3 {
+			if len(p) != 0 {
+				return record{}, errors.New("meta: bad checksum")
+			}
+		}
+	}
+	if ver == 4 {
+		if rec.acl, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if rec.tags, p, err = readStr(p); err != nil {
+			return record{}, err
+		}
+		if len(p) != 0 {
+			return record{}, errors.New("meta: bad record")
+		}
 	}
 	return rec, nil
 }

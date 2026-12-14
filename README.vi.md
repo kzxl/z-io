@@ -2,7 +2,7 @@
 
 Tóm tắt tiếng Việt. Tài liệu chính là [README.md](README.md) (tiếng Anh).
 
-Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host. P1.6: kiểm CRC32, CRC32C và SHA-256, CORS, và hủy multipart dở sau một TTL. P1.7: liệt kê multipart dở, checksum composite, và trả checksum đã lưu khi Get/Head. P1.8: CORS theo bucket, checksum SHA-1 và CRC64NVME, và nhớ thuật toán checksum của multipart.
+Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host. P1.6: kiểm CRC32, CRC32C và SHA-256, CORS, và hủy multipart dở sau một TTL. P1.7: liệt kê multipart dở, checksum composite, và trả checksum đã lưu khi Get/Head. P1.8: CORS theo bucket, checksum SHA-1 và CRC64NVME, và nhớ thuật toán checksum của multipart. P1.9: xoay file volume theo trần kích thước, ACL canned, và tag của object/bucket.
 
 Dự án độc lập: không liên kết, không được bảo trợ, và không phải sản phẩm của Amazon hay MinIO. "S3" và "Amazon S3" là trademark của Amazon. z-io không dùng logo hay tên thương mại của các bên đó.
 
@@ -59,24 +59,31 @@ Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`. 
 - **SHA-1 và CRC64NVME**: cùng đường kiểm lúc ghi, lưu, echo response, và trả lại ở Get/Head như CRC32, CRC32C và SHA-256. Get/Head vẫn cần `x-amz-checksum-mode: ENABLED`. SHA-1 nhận `FULL_OBJECT` và `COMPOSITE`. CRC64NVME chỉ `FULL_OBJECT`. Type composite hoặc giá trị `base64-N` cho CRC64NVME là `InvalidRequest`.
 - **Thuật toán checksum multipart**: CreateMultipartUpload lưu `x-amz-checksum-algorithm` và `x-amz-checksum-type` khi client gửi thuật toán. Type mặc định là `COMPOSITE`, riêng CRC64NVME là `FULL_OBJECT`. Response trả lại cả hai header. Mỗi UploadPart phải gửi checksum đúng thuật toán đó. ListParts trả thuật toán của upload và checksum từng part đã lưu. ListMultipartUploads kèm thuật toán. CompleteMultipartUpload dùng thuật toán đã lưu khi request complete không gửi, và từ chối thuật toán hoặc type khác.
 
+## P1.9
+
+- **Nhiều volume**: `-volume-max-size` (byte, hoặc hậu tố `K`/`M`/`G` hay `KiB`/`MiB`/`GiB`; `0` = tắt) mở file append-only mới khi volume đang ghi đã chạm offset đó và đã có needle. Volume 0 vẫn là `volume.dat`. File sau là `volume-000001.dat`, `volume-000002.dat`, … Needle không bị cắt, nên một lần ghi có thể vượt trần. Meta lưu id volume, offset và độ dài. Get, Head, Range, CopyObject, multipart, checksum và GC đọc qua các file đó. GC nén từng volume có needle mồ côi hoặc đuôi rách, volume sạch giữ nguyên. `gc.phase` vẫn rollback hoặc roll forward mọi file volume đang đổi.
+- **ACL**: canned ACL trên PutObject, CreateBucket, `PUT ?acl` và `GET ?acl` cho bucket và object. Object: `private` (mặc định), `public-read`, `public-read-write`, `authenticated-read`, `bucket-owner-read`, `bucket-owner-full-control`, `aws-exec-read`. Bucket dùng `log-delivery-write` thay cho `aws-exec-read`. `public-read` và `public-read-write` cho phép GET và HEAD không chữ ký với object đó. Trên bucket thì cho phép ListObjects và HeadBucket không chữ ký. Ghi vẫn cần SigV4, kể cả `public-read-write`. Request có chữ ký thì phải đúng; chữ ký sai bị từ chối dù ACL cho phép đọc ẩn danh. CopyObject dùng `x-amz-acl` hoặc `private`. Giá trị còn sau restart và GC. GetObjectAcl và GetBucketAcl cũng trả `x-amz-acl`.
+- **Tagging**: `PUT`, `GET` và `DELETE ?tagging` trên object (tối đa 10 tag) và bucket (tối đa 50). Put bắt buộc `Content-MD5`. PutObject và CreateMultipartUpload nhận `x-amz-tagging` dạng `key=value` nối bằng `&`. CopyObject theo `x-amz-tagging-directive`: `COPY` (mặc định) hoặc `REPLACE`. PutObject sau đó thay bộ tag. Tag còn sau restart và GC.
+
+Versioning không nằm trong bản này. Version id và delete marker sẽ đổi Get, Delete, List và GC của mọi object, nên để batch sau.
+
 CreateBucket, HeadBucket, DeleteBucket, ListBuckets và GetBucketLocation đã đủ cho client path-style cơ bản. `scripts/zprobe` sinh JSON loadtest cho ZProbe (403 không ký, GET soak có presign, SlowDown, PUT đè, Range). Presign hết hạn sau một giờ. ZProbe không tự ký request.
 
 ## Non-goals
 
-Không làm: erasure coding, cụm replica, IAM/policy đầy đủ, versioning, lifecycle, SSE-KMS, object lock, S3 Select, nén trong suốt.
-
-Cũng chưa làm: nhiều volume, ACL, tagging.
+Không làm: erasure coding, cụm replica, IAM/policy đầy đủ, versioning, lifecycle, SSE-KMS, object lock, S3 Select, nén trong suốt. Không lưu grant list ngoài canned ACL. Không nhận ghi ẩn danh.
 
 ## Layout đĩa
 
 Không one-file-per-object.
 
-- `volume.dat` — needle append-only: header 32 byte (magic, CRC32, size) + payload.
-- `meta.log` — journal metadata (object và multipart) + index trong RAM sau khi replay.
+- `volume.dat` — volume 0, needle append-only: header 32 byte (magic, CRC32, size) + payload.
+- `volume-000001.dat`, `volume-000002.dat`, … — volume sau khi `-volume-max-size` xoay. Mỗi needle là id volume, offset và độ dài.
+- `meta.log` — journal metadata (object, ACL, tag và multipart) + index trong RAM sau khi replay.
 
 Thứ tự commit của PUT thành công: ghi needle → fsync volume → append meta → fsync meta → 200. Crash trước khi meta durable thì Get không thấy object, nên không trả body cụt. Needle đó là mồ côi cho đến `Store.GC`.
 
-GC ghi `volume.dat.new` và `meta.log.new`, rồi đổi tên qua `gc.phase` (`vol` rồi `meta`) để crash giữa chừng rollback hoặc roll forward lúc Open. Xong thì chỉ còn hai file chính.
+GC ghi file `.new` cho từng volume nó nén, cộng `meta.log.new`, rồi đổi tên qua `gc.phase` (`vol` rồi `meta`) để crash giữa chừng rollback hoặc roll forward lúc Open. Volume không có needle mồ côi được giữ nguyên. Xong thì không còn `.new`, `.bak` và file phase.
 
 ## Chạy
 
@@ -86,9 +93,9 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 Cặp `zioadmin` / `zioadmin-secret` chỉ là khóa demo. Đừng dùng cho dữ liệu thật.
 
-Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`.
+Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`, `ZIO_VOLUME_MAX_SIZE`.
 
-Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn), GC interval `0` (không GC nền), upload TTL `0` (giữ multipart dở), virtual-host tự nhận, CORS `permissive`. Thư mục dữ liệu và cả hai khóa là bắt buộc.
+Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn), GC interval `0` (không GC nền), upload TTL `0` (giữ multipart dở), virtual-host tự nhận, CORS `permissive`, trần volume `0` (tiếp tục ghi volume đang mở). Thư mục dữ liệu và cả hai khóa là bắt buộc.
 
 ```powershell
 go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
@@ -104,7 +111,7 @@ Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_pa
 go test ./...
 ```
 
-Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, header checksum (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), checksum composite, lấy lại checksum, ListParts (kể cả checksum từng part), ListMultipartUploads, CORS toàn cục và theo bucket, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, TTL upload rồi GC, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host (kể cả bucket có dấu chấm), multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, header checksum (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), checksum composite, lấy lại checksum, ListParts (kể cả checksum từng part), ListMultipartUploads, CORS toàn cục và theo bucket, needle, meta, GC (kể cả `POST /zio/v1/gc` và nén nhiều volume), ETag multipart, min part 5 MiB, TTL upload rồi GC, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host (kể cả bucket có dấu chấm), ACL canned (GET/HEAD/List ẩn danh khi `public-read`, còn lại cần SigV4), tag object và bucket, directive tag của CopyObject, multipart qua restart và qua nhiều volume, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
 
 ```powershell
 go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed

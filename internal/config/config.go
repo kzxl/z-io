@@ -23,6 +23,7 @@ type Config struct {
 	UploadTTL   time.Duration
 	VirtualHost string
 	CORS        string
+	VolumeMax   int64
 }
 
 // Parse reads flags. Defaults come from the environment.
@@ -39,6 +40,7 @@ func Parse(args []string) (Config, error) {
 	ttl := fs.String("upload-ttl", env("ZIO_UPLOAD_TTL", "0"), "abort incomplete multipart uploads older than this, for example 24h (0 disables)")
 	vh := fs.String("virtual-host", env("ZIO_VIRTUAL_HOST", ""), "virtual-host base domain, empty for auto, or off")
 	cors := fs.String("cors", env("ZIO_CORS", "permissive"), "CORS mode: permissive, off, or a comma-separated origin list")
+	volMax := fs.String("volume-max-size", env("ZIO_VOLUME_MAX_SIZE", "0"), "rotate to a new volume file at this size in bytes (for example 1GiB); 0 disables")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -47,6 +49,10 @@ func Parse(args []string) (Config, error) {
 		return Config{}, err
 	}
 	uploadTTL, err := parseDurationFlag("upload-ttl", *ttl)
+	if err != nil {
+		return Config{}, err
+	}
+	maxSize, err := parseSizeFlag("volume-max-size", *volMax)
 	if err != nil {
 		return Config{}, err
 	}
@@ -61,6 +67,7 @@ func Parse(args []string) (Config, error) {
 		UploadTTL:   uploadTTL,
 		VirtualHost: strings.TrimSpace(*vh),
 		CORS:        strings.TrimSpace(*cors),
+		VolumeMax:   maxSize,
 	}
 	if cfg.DataDir == "" {
 		return Config{}, errors.New("data directory is required (-data or ZIO_DATA_DIR)")
@@ -81,6 +88,37 @@ func Parse(args []string) (Config, error) {
 		return Config{}, fmt.Errorf("rate must be >= 0")
 	}
 	return cfg, nil
+}
+
+func parseSizeFlag(name, raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "0" {
+		return 0, nil
+	}
+	mult := int64(1)
+	upper := strings.ToUpper(raw)
+	for _, suf := range []struct {
+		s string
+		m int64
+	}{
+		{"GIB", 1 << 30}, {"GI", 1 << 30}, {"GB", 1 << 30}, {"G", 1 << 30},
+		{"MIB", 1 << 20}, {"MI", 1 << 20}, {"MB", 1 << 20}, {"M", 1 << 20},
+		{"KIB", 1 << 10}, {"KI", 1 << 10}, {"KB", 1 << 10}, {"K", 1 << 10},
+	} {
+		if strings.HasSuffix(upper, suf.s) && len(upper) > len(suf.s) {
+			raw = strings.TrimSpace(raw[:len(raw)-len(suf.s)])
+			mult = suf.m
+			break
+		}
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative size in bytes (for example 1GiB)", name)
+	}
+	if mult > 1 && n > (1<<62)/mult {
+		return 0, fmt.Errorf("%s is too large", name)
+	}
+	return n * mult, nil
 }
 
 func parseDurationFlag(name, raw string) (time.Duration, error) {

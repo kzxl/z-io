@@ -18,7 +18,7 @@ func TestParseRequiresDataAndKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AccessKey != "ak" || cfg.SecretKey != "sk" || cfg.Region != "us-east-1" || cfg.Rate != 10 || cfg.Addr != ":9000" || cfg.GCInterval != 0 || cfg.UploadTTL != 0 || cfg.VirtualHost != "" || cfg.CORS != "permissive" {
+	if cfg.AccessKey != "ak" || cfg.SecretKey != "sk" || cfg.Region != "us-east-1" || cfg.Rate != 10 || cfg.Addr != ":9000" || cfg.GCInterval != 0 || cfg.UploadTTL != 0 || cfg.VirtualHost != "" || cfg.CORS != "permissive" || cfg.VolumeMax != 0 {
 		t.Fatalf("%+v", cfg)
 	}
 	cfg, err = Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-gc-interval", "30s", "-upload-ttl", "24h", "-virtual-host", "localhost", "-cors", "off"})
@@ -30,6 +30,13 @@ func TestParseRequiresDataAndKeys(t *testing.T) {
 	}
 	if _, err := Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-upload-ttl", "-1s"}); err == nil {
 		t.Fatal("expected negative upload ttl to fail")
+	}
+	cfg, err = Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-volume-max-size", "2KiB"})
+	if err != nil || cfg.VolumeMax != 2048 {
+		t.Fatalf("volume max %v %+v", err, cfg)
+	}
+	if _, err := Parse([]string{"-data", t.TempDir(), "-access-key", "ak", "-secret-key", "sk", "-volume-max-size", "-1"}); err == nil {
+		t.Fatal("expected negative volume max to fail")
 	}
 	_, err = Parse([]string{"-h"})
 	if !errors.Is(err, flag.ErrHelp) {

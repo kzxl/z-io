@@ -14,10 +14,13 @@ const (
 	needleMagic uint32 = 0x31444E5A
 )
 
-// Extent locates one needle inside the volume.
+// Extent locates one needle. Vol selects the volume file.
+// Volume 0 is volume.dat. Later files are volume-000001.dat and so on.
+// Offset is the file offset of the needle header. Size is the payload length.
 type Extent struct {
-	Offset int64 // file offset of the needle header
-	Size   int64 // payload bytes
+	Vol    uint32
+	Offset int64
+	Size   int64
 }
 
 // ErrCRC is returned when a needle payload does not match its header CRC.

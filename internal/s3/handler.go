@@ -99,17 +99,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, http.StatusServiceUnavailable, "SlowDown", "Please reduce your request rate.")
 		return
 	}
-	auth, err := h.auth.Authenticate(r, time.Now())
-	if err != nil {
-		h.writeErr(w, r, err)
-		return
+	anonymous := !hasCredential(r)
+	var auth sigv4.AuthResult
+	if !anonymous {
+		var err error
+		auth, err = h.auth.Authenticate(r, time.Now())
+		if err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/zio/v1/gc" {
+		if anonymous {
+			h.fail(w, r, http.StatusForbidden, "AccessDenied", "Authorization header is required.")
+			return
+		}
 		h.gc(w, r)
 		return
 	}
 	bucket, key := h.resolvePath(r)
 	if bucket == "" {
+		if anonymous {
+			h.fail(w, r, http.StatusForbidden, "AccessDenied", "Authorization header is required.")
+			return
+		}
 		if r.Method == http.MethodGet {
 			h.listBuckets(w, r)
 			return
@@ -126,6 +139,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	if anonymous {
+		if !anonymousRead(r, bucket, key, q) || !h.publicACL(bucket, key) {
+			h.fail(w, r, http.StatusForbidden, "AccessDenied", "Authorization header is required.")
+			return
+		}
+	}
 	if q.Has("cors") {
 		if key != "" {
 			h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "cors is not implemented.")
@@ -141,6 +160,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			h.fail(w, r, http.StatusMethodNotAllowed, "MethodNotAllowed", "The CORS operation does not support this method.")
 		}
+		return
+	}
+	if q.Has("acl") {
+		h.aclOp(w, r, bucket, key)
+		return
+	}
+	if q.Has("tagging") {
+		h.taggingOp(w, r, bucket, key)
 		return
 	}
 	if name := unsupportedQuery(q); name != "" {
@@ -194,10 +221,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) createBucket(w http.ResponseWriter, r *http.Request, bucket string) {
+	acl, err := meta.ParseBucketACL(r.Header.Get("X-Amz-Acl"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
+	existed := h.store.HasBucket(bucket) == nil
 	if err := h.store.CreateBucket(bucket); err != nil {
 		h.writeErr(w, r, err)
 		return
+	}
+	if !existed && acl != meta.ACLPrivate {
+		if err := h.store.PutBucketACL(bucket, acl); err != nil {
+			h.writeErr(w, r, err)
+			return
+		}
 	}
 	w.Header().Set("Location", "/"+bucket)
 	w.WriteHeader(http.StatusOK)
@@ -312,6 +351,16 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 	if !h.allowPut(w, r, bucket, key) {
 		return
 	}
+	acl, err := meta.ParseObjectACL(r.Header.Get("X-Amz-Acl"))
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	tags, err := parseAmzTagging(r.Header.Get("X-Amz-Tagging"), meta.MaxObjectTags)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	ctype := r.Header.Get("Content-Type")
 	if ctype == "" {
 		ctype = "application/octet-stream"
@@ -361,6 +410,8 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		ModTime:     time.Now().UTC(),
 		CRC32:       res.CRC32,
 		Extents:     []volume.Extent{res.Extent},
+		ACL:         acl,
+		Tags:        tags,
 	}
 	applyObjectChecksum(&obj, ck.persisted())
 	if err := h.store.CommitObject(bucket, obj); err != nil {
@@ -508,6 +559,10 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "A part checksum is required for the algorithm declared on this upload.")
 	case errors.Is(err, meta.ErrNoCORS):
 		h.fail(w, r, http.StatusNotFound, "NoSuchCORSConfiguration", "The CORS configuration does not exist.")
+	case errors.Is(err, meta.ErrBadACL):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The canned ACL is not valid.")
+	case errors.Is(err, meta.ErrBadTag):
+		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "The tagging configuration is not valid.")
 	case errors.Is(err, errSHA):
 		h.fail(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided x-amz-content-sha256 does not match.")
 	case errors.Is(err, errIncomplete):
@@ -722,7 +777,7 @@ func splitPath(p string) (bucket, key string) {
 }
 
 func unsupportedQuery(q url.Values) string {
-	for _, k := range []string{"acl", "tagging", "versions", "policy", "lifecycle", "website", "encryption", "torrent"} {
+	for _, k := range []string{"versions", "versioning", "policy", "lifecycle", "website", "encryption", "torrent"} {
 		if q.Has(k) {
 			return k
 		}
