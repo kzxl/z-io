@@ -80,20 +80,28 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		h.uploadPartCopy(w, r, bucket, key, uploadID, partNum)
 		return
 	}
+	ck, err := parseChecksum(r, false)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	body, expect, _, err := h.openBody(r, auth)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
+	body = ck.wrap(body)
 	wantSHA := r.Header.Get("X-Amz-Content-Sha256")
 	res, err := h.store.WriteNeedle(body, func(res volume.AppendResult) error {
 		if expect >= 0 && res.Size != expect {
 			return errIncomplete
 		}
 		if !strings.HasPrefix(wantSHA, "STREAMING-") {
-			return checkSHA(wantSHA, res.SHA256)
+			if err := checkSHA(wantSHA, res.SHA256); err != nil {
+				return err
+			}
 		}
-		return nil
+		return ck.verify(res.CRC32, 0, res.SHA256)
 	})
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -106,6 +114,7 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		return
 	}
 	w.Header().Set("ETag", quoteETag(etag))
+	ck.apply(w.Header())
 	h.puts.Add(1)
 	w.WriteHeader(http.StatusOK)
 }
@@ -130,6 +139,11 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 		seen[p.PartNumber] = struct{}{}
 	}
 	sort.Slice(body.Parts, func(i, j int) bool { return body.Parts[i].PartNumber < body.Parts[j].PartNumber })
+	ck, err := parseChecksum(r, true)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 
 	var committed meta.Object
 	var lastErr error
@@ -161,7 +175,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			h.writeErr(w, r, err)
 			return
 		}
-		sum, n, err := h.store.ChecksumMatch(exts, up.Gen)
+		dig, err := h.store.DigestMatch(exts, up.Gen)
 		if err != nil {
 			if err == meta.ErrStale {
 				lastErr = err
@@ -170,8 +184,12 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			h.writeErr(w, r, err)
 			return
 		}
-		if n != size {
+		if dig.Size != size {
 			h.fail(w, r, http.StatusInternalServerError, "InternalError", "Part sizes did not match the stored needles.")
+			return
+		}
+		if err := ck.verify(dig.CRC32, dig.CRC32C, dig.SHA256); err != nil {
+			h.writeErr(w, r, err)
 			return
 		}
 		obj := meta.Object{
@@ -179,7 +197,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 			ETag:        etag,
 			Size:        size,
 			ContentType: up.ContentType,
-			CRC32:       sum,
+			CRC32:       dig.CRC32,
 			Extents:     exts,
 		}
 		if err := h.store.CommitUpload(bucket, obj, uploadID, up.Gen); err != nil {
@@ -204,6 +222,7 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 		scheme = "https"
 	}
 	w.Header().Set("ETag", quoteETag(committed.ETag))
+	ck.apply(w.Header())
 	writeXML(w, http.StatusOK, completeResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
 		Location: scheme + "://" + r.Host + r.URL.EscapedPath(),

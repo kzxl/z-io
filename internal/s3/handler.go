@@ -24,13 +24,14 @@ import (
 )
 
 var (
-	errIncomplete = errors.New("incomplete body")
-	errBadDigest  = errors.New("bad digest")
-	errSHA        = errors.New("sha256 mismatch")
-	errStreaming  = errors.New("streaming payload")
-	errDecodedLen = errors.New("decoded length")
-	errBadCopy    = errors.New("bad copy source")
-	errCopyVer    = errors.New("copy version")
+	errIncomplete    = errors.New("incomplete body")
+	errBadDigest     = errors.New("bad digest")
+	errInvalidDigest = errors.New("invalid digest")
+	errSHA           = errors.New("sha256 mismatch")
+	errStreaming     = errors.New("streaming payload")
+	errDecodedLen    = errors.New("decoded length")
+	errBadCopy       = errors.New("bad copy source")
+	errCopyVer       = errors.New("copy version")
 )
 
 // Handler serves a path-style S3 API, plus optional virtual-hosted bucket names.
@@ -42,9 +43,18 @@ type Handler struct {
 	listenHost  string
 	virtualHost string
 	started     time.Time
+	cors        corsConfig
 	puts        atomic.Int64
 	gets        atomic.Int64
 	errors      atomic.Int64
+	putUs       atomic.Int64
+	putN        atomic.Int64
+	getUs       atomic.Int64
+	getN        atomic.Int64
+	gcRuns      atomic.Int64
+	gcErrors    atomic.Int64
+	gcReclaimed atomic.Int64
+	expired     atomic.Int64
 }
 
 // New builds a handler. ratePerSec <= 0 disables admission control.
@@ -64,6 +74,7 @@ func New(store *meta.Store, cred sigv4.Credentials, ratePerSec int) *Handler {
 	if ratePerSec > 0 {
 		h.limit = ratelimit.New(ratePerSec, ratelimit.Per(time.Second))
 	}
+	h.SetCORS("permissive")
 	return h
 }
 
@@ -72,6 +83,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	w.Header().Set("Server", "z-io")
 	w.Header().Set("x-amz-request-id", newID())
+	if h.applyCORS(w, r) && r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if isProbe(r) {
 		if r.URL.Path == "/health" {
 			h.health(w, r)
@@ -272,6 +287,7 @@ func parseMaxKeys(raw string) (int, bool) {
 }
 
 func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.AuthResult, bucket, key string) {
+	start := time.Now()
 	if !h.allowPut(w, r, bucket, key) {
 		return
 	}
@@ -285,11 +301,17 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 	}
 	// Durability: stream the needle, fsync the volume, append meta, fsync meta, then 200.
 	// A hash mismatch or a short body truncates the tail and does not commit meta.
+	ck, err := parseChecksum(r, true)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	body, expect, checkHash, err := h.openBody(r, auth)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
+	body = ck.wrap(body)
 	wantSHA := r.Header.Get("X-Amz-Content-Sha256")
 	wantMD5 := r.Header.Get("Content-Md5")
 	res, err := h.store.WriteNeedle(body, func(res volume.AppendResult) error {
@@ -301,7 +323,10 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 				return err
 			}
 		}
-		return checkMD5(wantMD5, res.MD5)
+		if err := checkMD5(wantMD5, res.MD5); err != nil {
+			return err
+		}
+		return ck.verify(res.CRC32, 0, res.SHA256)
 	})
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -322,11 +347,20 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, auth sigv4.A
 		return
 	}
 	w.Header().Set("ETag", quoteETag(obj.ETag))
+	ck.apply(w.Header())
 	h.puts.Add(1)
+	h.observe(&h.putUs, &h.putN, time.Since(start))
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key string) {
+	t0 := time.Now()
+	hit := false
+	defer func() {
+		if hit {
+			h.observe(&h.getUs, &h.getN, time.Since(t0))
+		}
+	}()
 	obj, err := h.store.Head(bucket, key)
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -336,6 +370,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	case http.StatusNotModified:
 		h.writeNotModified(w, obj)
 		h.gets.Add(1)
+		hit = true
 		return
 	case http.StatusPreconditionFailed:
 		h.fail(w, r, http.StatusPreconditionFailed, "PreconditionFailed", "At least one of the preconditions you specified did not hold.")
@@ -356,6 +391,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 		objectHeaders(w, obj, end-start+1)
 		w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10)+"/"+strconv.FormatInt(obj.Size, 10))
 		h.gets.Add(1)
+		hit = true
 		w.WriteHeader(http.StatusPartialContent)
 		copyFixed(w, reader)
 		return
@@ -367,6 +403,7 @@ func (h *Handler) getObject(w http.ResponseWriter, r *http.Request, bucket, key 
 	}
 	objectHeaders(w, obj, obj.Size)
 	h.gets.Add(1)
+	hit = true
 	w.WriteHeader(http.StatusOK)
 	copyFixed(w, reader)
 }
@@ -413,6 +450,23 @@ func (h *Handler) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		h.fail(w, r, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range is not satisfiable.")
 	case errors.Is(err, errBadDigest):
 		h.fail(w, r, http.StatusBadRequest, "BadDigest", "The Content-MD5 you specified did not match what we received.")
+	case errors.Is(err, errInvalidDigest):
+		h.fail(w, r, http.StatusBadRequest, "InvalidDigest", "The Content-MD5 you specified is not valid.")
+	case errors.Is(err, errChecksumMismatch):
+		name := "checksum"
+		var ce *ckErr
+		if errors.As(err, &ce) && ce.algo != "" {
+			name = checksumHeaderLabel(ce.algo)
+		}
+		h.fail(w, r, http.StatusBadRequest, "BadDigest", "The "+name+" you specified did not match what we received.")
+	case errors.Is(err, errChecksumInvalid):
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "The checksum value is not valid.")
+	case errors.Is(err, errChecksumAlgo):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "This checksum algorithm is not implemented.")
+	case errors.Is(err, errChecksumMulti):
+		h.fail(w, r, http.StatusBadRequest, "InvalidRequest", "Multiple checksum algorithms were specified.")
+	case errors.Is(err, errChecksumComposite):
+		h.fail(w, r, http.StatusNotImplemented, "NotImplemented", "Composite multipart checksums are not implemented.")
 	case errors.Is(err, errSHA):
 		h.fail(w, r, http.StatusBadRequest, "XAmzContentSHA256Mismatch", "The provided x-amz-content-sha256 does not match.")
 	case errors.Is(err, errIncomplete):
@@ -540,14 +594,34 @@ func checkSHA(header string, sum []byte) error {
 }
 
 func checkMD5(header string, sum []byte) error {
-	if header == "" {
+	norm, present := normalizeMD5(header)
+	if !present {
 		return nil
 	}
-	got, err := base64.StdEncoding.DecodeString(header)
-	if err != nil || len(got) != len(sum) || subtle.ConstantTimeCompare(got, sum) != 1 {
+	if norm == "" {
+		return errInvalidDigest
+	}
+	got, err := base64.StdEncoding.DecodeString(norm)
+	if err != nil || len(got) != 16 {
+		return errInvalidDigest
+	}
+	if subtle.ConstantTimeCompare(got, sum) != 1 {
 		return errBadDigest
 	}
 	return nil
+}
+
+// normalizeMD5 trims space and one pair of quotes.
+// present is false when the header is absent.
+func normalizeMD5(header string) (string, bool) {
+	raw := strings.TrimSpace(header)
+	if raw == "" {
+		return "", false
+	}
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = strings.TrimSpace(raw[1 : len(raw)-1])
+	}
+	return raw, true
 }
 
 func parseRange(spec string, size int64) (start, end int64, err error) {

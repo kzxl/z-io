@@ -1,6 +1,6 @@
 # z-io
 
-Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names.
+Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names. P1.6 checks CRC32, CRC32C, and SHA-256 checksums, adds CORS, and aborts incomplete multipart uploads after a TTL.
 
 Independent project: not affiliated with, endorsed by, or a product of Amazon or MinIO. "S3" and "Amazon S3" are trademarks of Amazon. z-io does not use those parties' logos or trade names.
 
@@ -36,13 +36,23 @@ Vietnamese summary: [README.vi.md](README.vi.md).
 - **ListObjects v1**: a missing `list-type`, or `list-type=1`, uses `marker` / `NextMarker`. `list-type=2` stays ListObjectsV2.
 - **DeleteObjects**: `POST /{bucket}?delete` with a `Content-MD5` of the XML body. Up to 1000 keys. A missing key is reported as deleted. `Quiet=true` omits successful keys. Presigned POST works because query auth is not limited to GET and PUT.
 - **Health and metrics**: `GET /health` and `HEAD /health` return `ok` with no credentials. `GET /metrics` is `text/plain` with `uptime_seconds`, `puts`, `gets`, `errors`, `volume_bytes`, and `objects`. These two paths are reserved when the query string is empty.
-- **Virtual-hosted buckets**: `bucket.localhost:9000/key` and `bucket.127.0.0.1:9000/key` are recognized automatically when the host is not the listen host. `-virtual-host example.com` uses that base domain. `-virtual-host off` keeps path-style only. The bucket label is a single DNS label (no dots).
+- **Virtual-hosted buckets**: `bucket.localhost:9000/key` and `bucket.127.0.0.1:9000/key` are recognized automatically when the host is not the listen host. `-virtual-host example.com` uses that base domain. `-virtual-host off` keeps path-style only. Automatic matching is one DNS label, so a bucket with a dot stays path-style (`/my.bucket/key`). An explicit base allows the dot: `my.bucket.example.com` is bucket `my.bucket`.
+
+## P1.6
+
+- **Checksums**: when the client sends `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, or `x-amz-checksum-sha256`, or `x-amz-checksum-algorithm` of `CRC32`, `CRC32C`, or `SHA256`, the bytes are checked. A mismatch is `BadDigest` and is not stored. A declared `x-amz-trailer` checksum is checked the same way. The response echoes the checksum. `FULL_OBJECT` is accepted on PutObject, CopyObject, and CompleteMultipartUpload. SHA-1, CRC64NVME, and composite multipart checksums (`value-N` or `x-amz-checksum-type: COMPOSITE`) are `NotImplemented`.
+- **CORS**: on by default (`-cors permissive`). `OPTIONS` is answered without credentials. Responses include `Access-Control-Allow-Origin: *`. `-cors off` disables it. `-cors https://app.example` echoes that origin only.
+- **Incomplete multipart TTL**: `-upload-ttl 24h` (or `0`, the default) aborts uploads older than that at startup and on a timer. DeleteBucket is `BucketNotEmpty` while an upload is still open. After the abort, `Store.GC` can reclaim the part needles. GC keeps the original upload clock.
+- **Metrics**: `/metrics` also reports `uploads`, `gc_runs`, `gc_errors`, `gc_reclaimed_bytes`, `uploads_expired`, `put_latency_us`, and `get_latency_us` (averages).
+- **Content-MD5**: surrounding space and one pair of quotes are accepted. A value that is not 16-byte standard base64 is `InvalidDigest`. A well-formed value that does not match is still `BadDigest`.
+
+CreateBucket, HeadBucket, DeleteBucket, ListBuckets, and GetBucketLocation were already enough for a basic path-style client. `scripts/zprobe` writes ZProbe loadtest JSON (unsigned 403, presigned GET soak, SlowDown, PUT overwrite, Range). Presigns expire after one hour. ZProbe does not sign requests itself.
 
 ## Non-goals
 
 Not implemented: erasure coding, replica clusters, a full IAM or bucket-policy language, versioning, lifecycle, SSE-KMS, object lock, S3 Select, and transparent compression.
 
-Also not implemented: multiple volumes, validation of `x-amz-checksum-*` values (the trailer signature is checked; the checksum bytes are not), ACL, and tagging.
+Also not implemented: multiple volumes, composite multipart checksums, SHA-1 and CRC64NVME checksums, ACL, and tagging.
 
 ## Disk layout
 
@@ -63,9 +73,9 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 `zioadmin` / `zioadmin-secret` are demo keys only. Do not use them for real data.
 
-Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_VIRTUAL_HOST`.
+Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`.
 
-Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited), GC interval `0` (no background GC), virtual-host auto. Data directory and both keys are required.
+Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited), GC interval `0` (no background GC), upload TTL `0` (incomplete uploads are kept), virtual-host auto, CORS `permissive`. Data directory and both keys are required.
 
 ```powershell
 go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
@@ -81,4 +91,8 @@ Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force
 go test ./...
 ```
 
-Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host, multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
+Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, checksum headers, CORS, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, upload TTL plus GC, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host (including a dotted bucket), multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
+
+```powershell
+go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed
+```

@@ -2,7 +2,7 @@
 
 Tóm tắt tiếng Việt. Tài liệu chính là [README.md](README.md) (tiếng Anh).
 
-Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host.
+Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host. P1.6: kiểm CRC32, CRC32C và SHA-256, CORS, và hủy multipart dở sau một TTL.
 
 Dự án độc lập: không liên kết, không được bảo trợ, và không phải sản phẩm của Amazon hay MinIO. "S3" và "Amazon S3" là trademark của Amazon. z-io không dùng logo hay tên thương mại của các bên đó.
 
@@ -36,13 +36,23 @@ Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`. 
 - **ListObjects v1**: không có `list-type`, hoặc `list-type=1`, dùng `marker` / `NextMarker`. `list-type=2` vẫn là ListObjectsV2.
 - **DeleteObjects**: `POST /{bucket}?delete`, bắt buộc `Content-MD5` của body XML. Tối đa 1000 key. Key không tồn tại vẫn tính là đã xóa. `Quiet=true` không liệt kê key thành công. Presigned POST dùng được vì query auth không khóa ở GET/PUT.
 - **Health và metrics**: `GET /health` và `HEAD /health` trả `ok`, không cần credential. `GET /metrics` là `text/plain`: `uptime_seconds`, `puts`, `gets`, `errors`, `volume_bytes`, `objects`. Hai path này được dành riêng khi query rỗng.
-- **Virtual-host**: `bucket.localhost:9000/key` và `bucket.127.0.0.1:9000/key` được nhận khi Host khác địa chỉ lắng nghe. `-virtual-host example.com` dùng domain đó. `-virtual-host off` chỉ path-style. Nhãn bucket là một label DNS (không có dấu chấm).
+- **Virtual-host**: `bucket.localhost:9000/key` và `bucket.127.0.0.1:9000/key` được nhận khi Host khác địa chỉ lắng nghe. `-virtual-host example.com` dùng domain đó. `-virtual-host off` chỉ path-style. Chế độ tự nhận chỉ một label DNS, nên bucket có dấu chấm dùng path-style (`/my.bucket/key`). Base chỉ định thì cho phép dấu chấm: `my.bucket.example.com` là bucket `my.bucket`.
+
+## P1.6
+
+- **Checksum**: client gửi `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, `x-amz-checksum-sha256`, hoặc `x-amz-checksum-algorithm` là `CRC32` / `CRC32C` / `SHA256` thì byte được kiểm. Lệch là `BadDigest` và không lưu. Trailer khai trong `x-amz-trailer` cũng vậy. Response trả lại checksum. `FULL_OBJECT` dùng được trên PutObject, CopyObject và CompleteMultipartUpload. SHA-1, CRC64NVME, và checksum composite multipart (`value-N` hoặc `x-amz-checksum-type: COMPOSITE`) là `NotImplemented`.
+- **CORS**: bật mặc định (`-cors permissive`). `OPTIONS` không cần credential. Response có `Access-Control-Allow-Origin: *`. `-cors off` tắt. `-cors https://app.example` chỉ echo đúng origin đó.
+- **TTL multipart dở**: `-upload-ttl 24h` (`0` là mặc định, giữ upload) hủy upload cũ hơn mức đó lúc khởi động và theo nhịp. DeleteBucket trả `BucketNotEmpty` khi còn upload. Sau khi hủy, `Store.GC` thu needle của part. GC giữ nguyên giờ tạo upload.
+- **Metrics**: `/metrics` thêm `uploads`, `gc_runs`, `gc_errors`, `gc_reclaimed_bytes`, `uploads_expired`, `put_latency_us`, `get_latency_us` (trung bình).
+- **Content-MD5**: chấp nhận khoảng trắng hai đầu và một cặp dấu nháy. Giá trị không phải base64 chuẩn 16 byte là `InvalidDigest`. Đúng dạng nhưng không khớp vẫn là `BadDigest`.
+
+CreateBucket, HeadBucket, DeleteBucket, ListBuckets và GetBucketLocation đã đủ cho client path-style cơ bản. `scripts/zprobe` sinh JSON loadtest cho ZProbe (403 không ký, GET soak có presign, SlowDown, PUT đè, Range). Presign hết hạn sau một giờ. ZProbe không tự ký request.
 
 ## Non-goals
 
 Không làm: erasure coding, cụm replica, IAM/policy đầy đủ, versioning, lifecycle, SSE-KMS, object lock, S3 Select, nén trong suốt.
 
-Cũng chưa làm: nhiều volume, kiểm giá trị `x-amz-checksum-*` (có kiểm chữ ký trailer, không kiểm byte checksum), ACL, tagging.
+Cũng chưa làm: nhiều volume, checksum composite multipart, checksum SHA-1 và CRC64NVME, ACL, tagging.
 
 ## Layout đĩa
 
@@ -63,9 +73,9 @@ go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-
 
 Cặp `zioadmin` / `zioadmin-secret` chỉ là khóa demo. Đừng dùng cho dữ liệu thật.
 
-Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_VIRTUAL_HOST`.
+Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`, `ZIO_GC_INTERVAL`, `ZIO_UPLOAD_TTL`, `ZIO_VIRTUAL_HOST`, `ZIO_CORS`.
 
-Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn), GC interval `0` (không GC nền), virtual-host tự nhận. Thư mục dữ liệu và cả hai khóa là bắt buộc.
+Mặc định: địa chỉ `127.0.0.1:9000`, region `us-east-1`, rate `0` (không giới hạn), GC interval `0` (không GC nền), upload TTL `0` (giữ multipart dở), virtual-host tự nhận, CORS `permissive`. Thư mục dữ liệu và cả hai khóa là bắt buộc.
 
 ```powershell
 go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1 -gc-interval 1h
@@ -81,4 +91,8 @@ Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_pa
 go test ./...
 ```
 
-Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host, multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, header checksum, CORS, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, TTL upload rồi GC, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host (kể cả bucket có dấu chấm), multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+
+```powershell
+go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed
+```

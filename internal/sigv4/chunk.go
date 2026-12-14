@@ -81,6 +81,20 @@ func (v *Verifier) OpenChunk(body io.Reader, mode int, auth AuthResult, decoded 
 	return cr
 }
 
+// Trailers returns a copy of the trailer headers from an OpenChunk reader.
+// The map is empty until Read reaches the terminating chunk.
+func Trailers(r io.Reader) map[string]string {
+	c, ok := r.(*chunkReader)
+	if !ok || len(c.captured) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.captured))
+	for k, v := range c.captured {
+		out[k] = v
+	}
+	return out
+}
+
 // TrailerCanonical is the SigV4 trailer block: lowercase "name:value\n" pairs, in order.
 // The wire encoding uses CRLF; the signed bytes use LF only.
 func TrailerCanonical(pairs [][2]string) string {
@@ -121,6 +135,7 @@ type chunkReader struct {
 	sig      string
 	hash     hash.Hash
 	trailers []string
+	captured map[string]string
 	state    int
 	err      error
 }
@@ -251,6 +266,7 @@ func (c *chunkReader) finishTrailers() error {
 		if err != nil {
 			return err
 		}
+		c.captured = headers
 		return c.checkTrailer(headers)
 	default:
 		return ErrChunkFormat

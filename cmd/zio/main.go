@@ -38,6 +38,18 @@ func main() {
 		Service:   "s3",
 	}, cfg.Rate)
 	h.SetRouting(cfg.Addr, cfg.VirtualHost)
+	h.SetCORS(cfg.CORS)
+	if cfg.UploadTTL > 0 {
+		n, err := st.ExpireUploads(time.Now(), cfg.UploadTTL)
+		if err != nil {
+			_ = st.Close()
+			log.Fatalf("expire uploads: %v", err)
+		}
+		h.NoteExpired(n)
+		if n > 0 {
+			log.Printf("upload ttl: aborted %d incomplete upload(s)", n)
+		}
+	}
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           h,
@@ -52,7 +64,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if cfg.GCInterval > 0 {
-		go runGC(ctx, st, cfg.GCInterval)
+		go runGC(ctx, st, h, cfg.GCInterval)
+	}
+	if cfg.UploadTTL > 0 {
+		go runUploadTTL(ctx, st, h, cfg.UploadTTL)
 	}
 	select {
 	case <-ctx.Done():
@@ -68,7 +83,7 @@ func main() {
 	}
 }
 
-func runGC(ctx context.Context, st *meta.Store, every time.Duration) {
+func runGC(ctx context.Context, st *meta.Store, h *s3.Handler, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -77,6 +92,7 @@ func runGC(ctx context.Context, st *meta.Store, every time.Duration) {
 			return
 		case <-t.C:
 			stats, err := st.GC()
+			h.NoteGC(err, stats.Reclaimed)
 			if err != nil {
 				log.Printf("gc: %v", err)
 				continue
@@ -86,6 +102,34 @@ func runGC(ctx context.Context, st *meta.Store, every time.Duration) {
 			}
 			if ctx.Err() != nil {
 				return
+			}
+		}
+	}
+}
+
+func runUploadTTL(ctx context.Context, st *meta.Store, h *s3.Handler, ttl time.Duration) {
+	every := time.Minute
+	if ttl < every {
+		every = ttl
+	}
+	if every < time.Second {
+		every = time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			n, err := st.ExpireUploads(time.Now(), ttl)
+			if err != nil {
+				log.Printf("upload ttl: %v", err)
+				continue
+			}
+			h.NoteExpired(n)
+			if n > 0 {
+				log.Printf("upload ttl: aborted %d incomplete upload(s)", n)
 			}
 		}
 	}

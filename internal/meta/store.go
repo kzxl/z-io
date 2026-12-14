@@ -7,6 +7,7 @@
 package meta
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -45,6 +46,16 @@ var (
 	// ErrClosed means the store has been closed.
 	ErrClosed = errors.New("store closed")
 )
+
+var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
+
+// PayloadDigest is the checksum of concatenated object bytes.
+type PayloadDigest struct {
+	CRC32  uint32
+	CRC32C uint32
+	SHA256 []byte
+	Size   int64
+}
 
 // Object is one committed object. Extents point at volume needles.
 type Object struct {
@@ -167,7 +178,7 @@ func (s *Store) DeleteBucket(name string) error {
 	if !ok {
 		return ErrNoBucket
 	}
-	if len(b.objects) > 0 {
+	if len(b.objects) > 0 || s.uploadsInLocked(name) {
 		return ErrNotEmpty
 	}
 	return s.appendLocked(record{op: opDeleteBucket, bucket: name, mtime: time.Now().UnixNano()})
@@ -435,36 +446,74 @@ func (s *Store) Delete(bucket, key string) error {
 // ChecksumExtents streams extents and returns the IEEE CRC32 of the concatenation.
 // Each needle CRC is verified. The buffer size is fixed.
 func (s *Store) ChecksumExtents(exts []volume.Extent) (uint32, int64, error) {
-	s.mu.RLock()
-	gen := s.gen
-	s.mu.RUnlock()
-	return s.ChecksumMatch(exts, gen)
+	d, err := s.DigestExtents(exts)
+	if err != nil {
+		return 0, 0, err
+	}
+	return d.CRC32, d.Size, nil
 }
 
 // ChecksumMatch is ChecksumExtents guarded by the volume generation from LookupUpload.
 func (s *Store) ChecksumMatch(exts []volume.Extent, gen uint64) (uint32, int64, error) {
+	d, err := s.DigestMatch(exts, gen)
+	if err != nil {
+		return 0, 0, err
+	}
+	return d.CRC32, d.Size, nil
+}
+
+// DigestExtents streams extents and returns CRC32, CRC32C, and SHA-256.
+func (s *Store) DigestExtents(exts []volume.Extent) (PayloadDigest, error) {
+	s.mu.RLock()
+	gen := s.gen
+	s.mu.RUnlock()
+	return s.digest(exts, gen)
+}
+
+// DigestMatch is DigestExtents guarded by the volume generation from LookupUpload.
+func (s *Store) DigestMatch(exts []volume.Extent, gen uint64) (PayloadDigest, error) {
+	return s.digest(exts, gen)
+}
+
+func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) {
 	s.mu.RLock()
 	if s.vol == nil {
 		s.mu.RUnlock()
-		return 0, 0, ErrClosed
+		return PayloadDigest{}, ErrClosed
 	}
 	if gen != s.gen {
 		s.mu.RUnlock()
-		return 0, 0, ErrStale
+		return PayloadDigest{}, ErrStale
 	}
 	r, err := s.vol.OpenExtents(exts)
 	s.mu.RUnlock()
 	if err != nil {
-		return 0, 0, err
+		return PayloadDigest{}, err
 	}
 	defer r.Close()
-	h := crc32.NewIEEE()
+	c32 := crc32.NewIEEE()
+	c32c := crc32.New(crc32cTable)
+	sh := sha256.New()
 	buf := make([]byte, 128<<10)
-	n, err := io.CopyBuffer(h, r, buf)
+	n, err := io.CopyBuffer(io.MultiWriter(c32, c32c, sh), r, buf)
 	if err != nil {
-		return 0, 0, err
+		return PayloadDigest{}, err
 	}
-	return h.Sum32(), n, nil
+	return PayloadDigest{
+		CRC32:  c32.Sum32(),
+		CRC32C: c32c.Sum32(),
+		SHA256: sh.Sum(nil),
+		Size:   n,
+	}, nil
+}
+
+func (s *Store) uploadsInLocked(bucket string) bool {
+	for _, up := range s.uploads {
+		if up.bucket == bucket {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) appendLocked(rec record) error {
@@ -583,10 +632,11 @@ func (s *Store) apply(rec record) {
 			return
 		}
 		s.uploads[id] = &liveUpload{
-			bucket: rec.bucket,
-			key:    rec.key,
-			ctype:  rec.contentType,
-			parts:  map[int]UploadPart{},
+			bucket:  rec.bucket,
+			key:     rec.key,
+			ctype:   rec.contentType,
+			created: time.Unix(0, rec.mtime).UTC(),
+			parts:   map[int]UploadPart{},
 		}
 	case opUploadPart:
 		up := s.uploads[rec.key]

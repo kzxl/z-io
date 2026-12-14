@@ -38,8 +38,12 @@ func virtualBucket(host, listenHost, mode string) (string, bool) {
 	if host == "" {
 		return "", false
 	}
+	// An explicit base domain allows dots in the bucket label
+	// (my.bucket.example.com). Automatic localhost matching stays one DNS
+	// label, so a dotted bucket name keeps using path-style.
+	explicit := strings.TrimSpace(mode) != ""
 	var bases []string
-	if strings.TrimSpace(mode) != "" {
+	if explicit {
 		bases = []string{strings.ToLower(stripPort(mode))}
 	} else {
 		bases = []string{"localhost", "127.0.0.1"}
@@ -60,7 +64,7 @@ func virtualBucket(host, listenHost, mode string) (string, bool) {
 			continue
 		}
 		label := strings.TrimSuffix(host, "."+base)
-		if label == "" || strings.Contains(label, ".") {
+		if label == "" || (strings.Contains(label, ".") && !explicit) {
 			continue
 		}
 		return label, true

@@ -251,13 +251,17 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 	sort.Strings(ids)
 	for _, id := range ids {
 		up := s.uploads[id]
+		created := up.created
+		if created.IsZero() {
+			created = time.Now().UTC()
+		}
 		if err := write(record{
 			op:          opUploadCreate,
 			bucket:      up.bucket,
 			key:         up.key,
 			contentType: up.ctype,
 			etag:        id,
-			mtime:       time.Now().UnixNano(),
+			mtime:       created.UnixNano(),
 		}); err != nil {
 			return err
 		}

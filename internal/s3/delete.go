@@ -29,7 +29,7 @@ func (h *Handler) deleteObjects(w http.ResponseWriter, r *http.Request, bucket s
 		h.fail(w, r, http.StatusBadRequest, "MalformedXML", "The XML you provided was not well-formed or did not validate.")
 		return
 	}
-	if r.Header.Get("Content-Md5") == "" {
+	if _, present := normalizeMD5(r.Header.Get("Content-Md5")); !present {
 		h.writeErr(w, r, errMissingMD5)
 		return
 	}

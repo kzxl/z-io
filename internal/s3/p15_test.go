@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -273,7 +274,7 @@ func TestTrailerPut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	canon := sigv4.TrailerCanonical([][2]string{{"x-amz-checksum-crc32", "AAAAAA=="}})
+	canon := sigv4.TrailerCanonical([][2]string{{"x-amz-checksum-crc32", crcSumB64(crc32.IEEE, []byte("hello"))}})
 	body := httpTrailerBody(e.cred.SecretKey, auth, [][]byte{[]byte("hello")}, canon)
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	req.ContentLength = int64(len(body))

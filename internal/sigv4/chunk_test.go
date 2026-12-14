@@ -78,12 +78,16 @@ func TestChunkReaderRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := unsignedChunks([][]byte{[]byte("hello"), []byte(" world")}, "x-amz-checksum-crc32:AAAAAA==")
-	got, err = io.ReadAll(NewVerifier(cred).OpenChunk(bytes.NewReader(raw), ChunkUnsigned, uauth, 11, nil))
+	cr := NewVerifier(cred).OpenChunk(bytes.NewReader(raw), ChunkUnsigned, uauth, 11, nil)
+	got, err = io.ReadAll(cr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(got) != "hello world" {
 		t.Fatalf("unsigned %q", got)
+	}
+	if Trailers(cr)["x-amz-checksum-crc32"] != "AAAAAA==" {
+		t.Fatalf("trailers %+v", Trailers(cr))
 	}
 }
 

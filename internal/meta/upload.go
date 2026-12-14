@@ -3,6 +3,7 @@ package meta
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"sort"
 	"time"
 
 	"github.com/kzxl/z-io/internal/volume"
@@ -21,15 +22,17 @@ type Upload struct {
 	Bucket      string
 	Key         string
 	ContentType string
+	Created     time.Time
 	Parts       map[int]UploadPart
 	Gen         uint64
 }
 
 type liveUpload struct {
-	bucket string
-	key    string
-	ctype  string
-	parts  map[int]UploadPart
+	bucket  string
+	key     string
+	ctype   string
+	created time.Time
+	parts   map[int]UploadPart
 }
 
 // CreateUpload records a multipart upload. The id survives process restart.
@@ -118,9 +121,50 @@ func (s *Store) LookupUpload(bucket, key, id string) (Upload, error) {
 		Bucket:      up.bucket,
 		Key:         up.key,
 		ContentType: up.ctype,
+		Created:     up.created,
 		Parts:       parts,
 		Gen:         s.gen,
 	}, nil
+}
+
+// UploadCount is the number of incomplete multipart uploads.
+func (s *Store) UploadCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.uploads)
+}
+
+// ExpireUploads drops multipart uploads created before now-ttl.
+// ttl <= 0 is a no-op. Dropped part needles become GC candidates.
+func (s *Store) ExpireUploads(now time.Time, ttl time.Duration) (int, error) {
+	if ttl <= 0 {
+		return 0, nil
+	}
+	cutoff := now.Add(-ttl)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.meta == nil {
+		return 0, ErrClosed
+	}
+	ids := make([]string, 0)
+	for id, up := range s.uploads {
+		if up.created.IsZero() || !up.created.After(cutoff) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	n := 0
+	for _, id := range ids {
+		up := s.uploads[id]
+		if up == nil {
+			continue
+		}
+		if err := s.dropUploadLocked(up.bucket, up.key, id); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 // DropUpload forgets an upload. Its needles become GC candidates.

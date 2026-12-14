@@ -36,3 +36,6 @@ Thumbs.db
 go.work
 go.work.sum
 vendor/
+
+# Generated ZProbe loadtest JSON (presigns expire and may contain demo keys)
+/scripts/zprobe/out/
