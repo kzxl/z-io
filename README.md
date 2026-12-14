@@ -1,58 +1,62 @@
 # z-io
 
-Daemon object store một node cho ZeroUniverse, với API tương thích S3 (path-style). P0 gồm SigV4 header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1 thêm presigned URL, aws-chunked, CopyObject, GC needle mồ côi, và multipart bền qua restart.
+Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart.
 
-Dự án độc lập: không liên kết, không được bảo trợ, và không phải sản phẩm của Amazon hay MinIO. "S3" và "Amazon S3" là trademark của Amazon. z-io không dùng logo hay tên thương mại của các bên đó.
+Independent project: not affiliated with, endorsed by, or a product of Amazon or MinIO. "S3" and "Amazon S3" are trademarks of Amazon. z-io does not use those parties' logos or trade names.
 
-Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`, không nhét S3/volume vào ZeroGo.
+Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo is imported through a `replace` directive. S3 and volume code stay in this repo, not inside ZeroGo.
 
-## Mục tiêu P0
+Vietnamese summary: [README.vi.md](README.vi.md).
 
-- HTTP server `cmd/zio`: addr, data dir, một cặp access key/secret, region.
+## P0
+
+- HTTP server `cmd/zio`: listen address, data directory, one access key/secret pair, and region.
 - Path-style `/{bucket}/{key}`.
 - PutObject, GetObject, HeadObject, DeleteObject.
 - ListObjectsV2: prefix, delimiter, continuation-token, max-keys.
-- Multipart: Create, UploadPart, Complete, Abort. ETag multipart là `hex-N` (MD5 của các MD5 part nối nhau, rồi `-` số part).
-- SigV4 qua header `Authorization`. `UNSIGNED-PAYLOAD` và SHA-256 payload đều được. Lệch giờ ±15 phút. So chữ ký bằng constant-time.
-- ETag single-part = MD5 hex. CRC32 IEEE nằm trong needle, tách khỏi ETag.
-- Admission tùy chọn bằng `github.com/kzxl/ZeroGo/resilience/ratelimit` (`-rate`, 0 = không giới hạn).
+- Multipart: CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload. The multipart ETag is `hex-N` (MD5 of the concatenated binary part MD5s, then `-` and the part count).
+- SigV4 via the `Authorization` header. Both `UNSIGNED-PAYLOAD` and a SHA-256 payload hash are accepted. Clock skew is ±15 minutes. Signatures are compared in constant time.
+- Single-part ETag is the MD5 hex digest. IEEE CRC32 is stored in the needle and is separate from the ETag.
+- Optional admission control via `github.com/kzxl/ZeroGo/resilience/ratelimit` (`-rate`; `0` means unlimited).
 
 ## P1
 
-- **Presigned URL**: query `X-Amz-Algorithm`, `Credential`, `Date`, `Expires`, `SignedHeaders`, `Signature`. GET và PUT. Hết hạn hoặc sai chữ ký thì từ chối. Tuổi tối đa 7 ngày. Payload của URL là `UNSIGNED-PAYLOAD`.
-- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (chữ ký từng chunk) và `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (bỏ trailer, không xác thực trailer). PutObject và UploadPart giải mã streaming, không buffer cả object. Cần `x-amz-decoded-content-length`.
-- **CopyObject**: `x-amz-copy-source`, cùng bucket hoặc cross-bucket path-style. `x-amz-metadata-directive` `COPY` (mặc định) hoặc `REPLACE` (đổi Content-Type). ETag giữ nguyên vì extent được chia sẻ, kể cả multipart `hex-N`.
-- **GC needle mồ côi**: `(*meta.Store).GC` quét volume, copy needle còn được object, part multipart, hoặc `WriteNeedle` chưa commit tham chiếu, rồi đổi file. Object sống vẫn đọc được. Không chạy lúc Open.
-- **Multipart bền**: Create, UploadPart, Abort, Complete ghi vào `meta.log`. Đóng Store rồi mở lại vẫn Complete hoặc Abort đúng.
+- **Presigned URL**: query parameters `X-Amz-Algorithm`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, `X-Amz-Signature`. GET and PUT. Expired or incorrectly signed URLs are rejected. Maximum lifetime is 7 days. The URL payload hash is `UNSIGNED-PAYLOAD`.
+- **aws-chunked**: `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (per-chunk signatures) and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` (trailers are discarded and not authenticated). PutObject and UploadPart decode the stream without buffering the whole object. `x-amz-decoded-content-length` is required.
+- **CopyObject**: `x-amz-copy-source`, same bucket or cross-bucket, path-style. `x-amz-metadata-directive` is `COPY` (default) or `REPLACE` (replaces Content-Type). The ETag is unchanged because extents are shared, including multipart `hex-N` ETags.
+- **Orphan-needle GC**: `(*meta.Store).GC` scans the volume, copies needles still referenced by an object, a multipart part, or a `WriteNeedle` that has not committed a reference, then swaps the files. Live objects remain readable. GC does not run on Open.
+- **Durable multipart**: Create, UploadPart, Abort, and Complete are appended to `meta.log`. After the Store is closed and reopened, Complete and Abort still apply to that upload.
 
 ## Non-goals
 
-Không làm: erasure coding, replica, IAM, versioning, lifecycle, SSE-KMS, nén trong suốt.
+Not implemented: erasure coding, replication, IAM, versioning, lifecycle, SSE-KMS, transparent compression.
 
-Cũng chưa làm: virtual-host, ListObjects v1, UploadPartCopy, chữ ký trailer (`x-amz-trailer-signature`), min part 5MiB, nhiều volume, `x-amz-checksum-*`, ACL/tagging/policy. GC không có endpoint HTTP hay vòng lặp nền trong `cmd/zio` — gọi `Store.GC` từ tiến trình đang giữ Store.
+Also not implemented: virtual-hosted-style requests, ListObjects v1, UploadPartCopy, trailer signatures (`x-amz-trailer-signature`), the 5 MiB minimum part size, multiple volumes, `x-amz-checksum-*`, ACL, tagging, and bucket policy. GC has no HTTP endpoint and no background loop in `cmd/zio`. Call `Store.GC` from the process that holds the Store.
 
-## Layout đĩa
+## Disk layout
 
-Không one-file-per-object.
+Not one file per object.
 
-- `volume.dat` — append-only needle: header 32 byte (magic, CRC32, size) + payload.
-- `meta.log` — journal metadata (object và multipart) + index trong RAM sau khi replay.
+- `volume.dat` — append-only needles: 32-byte header (magic, CRC32, size) plus payload.
+- `meta.log` — metadata journal (objects and multipart) plus an in-memory index rebuilt by replay.
 
-Thứ tự commit của PUT thành công: ghi needle → fsync volume → append meta → fsync meta → 200. Crash trước khi meta durable thì Get không thấy object, nên không trả body cụt. Needle đó là mồ côi cho đến `Store.GC`.
+Commit order of a successful PUT: write needle → fsync volume → append meta → fsync meta → 200. A crash before the meta record is durable means Get does not see the object, so the server does not return a truncated body. That needle stays orphaned until `Store.GC`.
 
-GC ghi `volume.dat.new` và `meta.log.new`, rồi đổi tên qua `gc.phase` (`vol` rồi `meta`) để crash giữa chừng rollback hoặc roll forward lúc Open. Xong thì chỉ còn hai file chính.
+GC writes `volume.dat.new` and `meta.log.new`, then renames through `gc.phase` (`vol`, then `meta`) so a crash mid-swap rolls back or rolls forward on Open. After a successful GC, only the two primary files remain.
 
-## Chạy
+## Run
 
 ```powershell
 go run ./cmd/zio -addr 127.0.0.1:9000 -data .\data -access-key zioadmin -secret-key zioadmin-secret -region us-east-1
 ```
 
-Cặp `zioadmin` / `zioadmin-secret` chỉ là khóa demo. Đừng dùng cho dữ liệu thật.
+`zioadmin` / `zioadmin-secret` are demo keys only. Do not use them for real data.
 
-Biến môi trường tương ứng: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`.
+Matching environment variables: `ZIO_ADDR`, `ZIO_DATA_DIR`, `ZIO_ACCESS_KEY`, `ZIO_SECRET_KEY`, `ZIO_REGION`, `ZIO_RATE`.
 
-Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region trùng `-region`. Payload hash `UNSIGNED-PAYLOAD`, SHA-256, hoặc `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` / `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
+Defaults: address `127.0.0.1:9000`, region `us-east-1`, rate `0` (unlimited). Data directory and both keys are required.
+
+Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force_path_style = true`, region equal to `-region`. Payload hash may be `UNSIGNED-PAYLOAD`, a SHA-256 digest, `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER`.
 
 ## Test
 
@@ -60,4 +64,4 @@ Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_pa
 go test ./...
 ```
 
-Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, needle, meta, GC, ETag multipart, httptest Put/Get/Head/Delete/List/Copy/overwrite, multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, needles, meta, GC, multipart ETag, httptest Put/Get/Head/Delete/List/Copy/overwrite, multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
