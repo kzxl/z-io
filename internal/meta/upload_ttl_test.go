@@ -19,7 +19,7 @@ func TestExpireUploadsThenGC(t *testing.T) {
 	if _, err := st.Put("bkt", "keep", "", strings.NewReader("kept-body")); err != nil {
 		t.Fatal(err)
 	}
-	id, err := st.CreateUpload("bkt", "mp", "text/plain")
+	id, err := st.CreateUpload("bkt", "mp", "text/plain", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestExpireUploadsThenGC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.AddPart("bkt", "mp", id, 1, hex.EncodeToString(res.MD5), res.Size, res.Extent); err != nil {
+	if err := st.AddPart("bkt", "mp", id, 1, hex.EncodeToString(res.MD5), res.Size, res.Extent, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	up, err := st.LookupUpload("bkt", "mp", id)
@@ -99,7 +99,7 @@ func TestExpireUploadsThenGC(t *testing.T) {
 		t.Fatalf("uploads %d", st.UploadCount())
 	}
 
-	emptyID, err := st.CreateUpload("empty", "k", "")
+	emptyID, err := st.CreateUpload("empty", "k", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

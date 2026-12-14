@@ -189,7 +189,7 @@ func TestGCKeepsUploadAndCrashOrphan(t *testing.T) {
 	if _, err := st.Put("bkt", "keep", "", strings.NewReader("kept-body")); err != nil {
 		t.Fatal(err)
 	}
-	id, err := st.CreateUpload("bkt", "big", "application/octet-stream")
+	id, err := st.CreateUpload("bkt", "big", "application/octet-stream", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestGCKeepsUploadAndCrashOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	etag := md5Hex("part-bytes")
-	if err := st.AddPart("bkt", "big", id, 1, etag, part.Size, part.Extent); err != nil {
+	if err := st.AddPart("bkt", "big", id, 1, etag, part.Size, part.Extent, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	ghost, err := st.WriteNeedle(strings.NewReader("ghost-not-committed"), nil)

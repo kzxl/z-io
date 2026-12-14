@@ -2,6 +2,7 @@ package s3_test
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -91,11 +92,13 @@ func TestChecksumHeadersAndTrailer(t *testing.T) {
 	if res.StatusCode != http.StatusBadRequest || !bytes.Contains(msg, []byte("Multiple checksum")) {
 		t.Fatalf("multi %d %s", res.StatusCode, msg)
 	}
+	sha1sum := sha1.Sum(body)
+	wantSHA1 := base64.StdEncoding.EncodeToString(sha1sum[:])
 	res = e.do(t, http.MethodPut, "/bkt/sha1", "", bytes.NewReader(body), map[string]string{
 		"X-Amz-Checksum-Algorithm": "SHA1",
 	})
 	msg = readBody(t, res)
-	if res.StatusCode != http.StatusNotImplemented {
+	if res.StatusCode != http.StatusOK || res.Header.Get("X-Amz-Checksum-Sha1") != wantSHA1 {
 		t.Fatalf("sha1 %d %s", res.StatusCode, msg)
 	}
 	res = e.do(t, http.MethodPut, "/bkt/junk", "", bytes.NewReader(body), map[string]string{

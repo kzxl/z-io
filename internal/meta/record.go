@@ -17,6 +17,8 @@ const (
 	opUploadCreate byte = 5
 	opUploadPart   byte = 6
 	opUploadDrop   byte = 7
+	opPutCORS      byte = 8
+	opDeleteCORS   byte = 9
 
 	maxRecord = 1 << 20
 )

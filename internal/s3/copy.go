@@ -62,7 +62,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 			h.writeErr(w, r, derr)
 			return
 		}
-		if verr := ck.verify(dig.CRC32, dig.CRC32C, dig.SHA256); verr != nil {
+		if verr := ck.verify(viewPayload(dig)); verr != nil {
 			h.writeErr(w, r, verr)
 			return
 		}
@@ -84,7 +84,7 @@ func (h *Handler) copyObject(w http.ResponseWriter, r *http.Request, bucket, key
 	})
 }
 
-func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string, partNum int) {
+func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, bucket, key, uploadID string, partNum int, up meta.Upload) {
 	srcBucket, srcKey, err := parseCopySource(r.Header.Get("X-Amz-Copy-Source"))
 	if err != nil {
 		h.writeErr(w, r, err)
@@ -131,20 +131,25 @@ func (h *Handler) uploadPartCopy(w http.ResponseWriter, r *http.Request, bucket,
 		h.writeErr(w, r, err)
 		return
 	}
+	if err := requirePartChecksum(up, ck); err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
 	src = ck.wrap(src)
 	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 1<<20))
 	res, err := h.store.WriteNeedle(src, func(res volume.AppendResult) error {
 		if res.Size != n {
 			return errIncomplete
 		}
-		return ck.verify(res.CRC32, 0, res.SHA256)
+		return ck.verify(digestView{crc32: res.CRC32, sha256: res.SHA256})
 	})
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
 	etag := hex.EncodeToString(res.MD5)
-	if err := h.store.AddPart(bucket, key, uploadID, partNum, etag, res.Size, res.Extent); err != nil {
+	ckAlgo, ckSum := partChecksum(ck)
+	if err := h.store.AddPart(bucket, key, uploadID, partNum, etag, res.Size, res.Extent, ckAlgo, ckSum); err != nil {
 		h.store.Abandon(res.Extent)
 		h.writeErr(w, r, err)
 		return

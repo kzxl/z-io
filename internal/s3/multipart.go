@@ -2,6 +2,7 @@ package s3
 
 import (
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"io"
@@ -25,16 +26,18 @@ type initiateResult struct {
 }
 
 type completeResult struct {
-	XMLName        xml.Name `xml:"CompleteMultipartUploadResult"`
-	Xmlns          string   `xml:"xmlns,attr"`
-	Location       string
-	Bucket         string
-	Key            string
-	ETag           string
-	ChecksumCRC32  string `xml:"ChecksumCRC32,omitempty"`
-	ChecksumCRC32C string `xml:"ChecksumCRC32C,omitempty"`
-	ChecksumSHA256 string `xml:"ChecksumSHA256,omitempty"`
-	ChecksumType   string `xml:"ChecksumType,omitempty"`
+	XMLName           xml.Name `xml:"CompleteMultipartUploadResult"`
+	Xmlns             string   `xml:"xmlns,attr"`
+	Location          string
+	Bucket            string
+	Key               string
+	ETag              string
+	ChecksumCRC32     string `xml:"ChecksumCRC32,omitempty"`
+	ChecksumCRC32C    string `xml:"ChecksumCRC32C,omitempty"`
+	ChecksumSHA1      string `xml:"ChecksumSHA1,omitempty"`
+	ChecksumSHA256    string `xml:"ChecksumSHA256,omitempty"`
+	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME,omitempty"`
+	ChecksumType      string `xml:"ChecksumType,omitempty"`
 }
 
 type completeXML struct {
@@ -42,11 +45,13 @@ type completeXML struct {
 }
 
 type completePart struct {
-	PartNumber     int    `xml:"PartNumber"`
-	ETag           string `xml:"ETag"`
-	ChecksumCRC32  string `xml:"ChecksumCRC32"`
-	ChecksumCRC32C string `xml:"ChecksumCRC32C"`
-	ChecksumSHA256 string `xml:"ChecksumSHA256"`
+	PartNumber        int    `xml:"PartNumber"`
+	ETag              string `xml:"ETag"`
+	ChecksumCRC32     string `xml:"ChecksumCRC32"`
+	ChecksumCRC32C    string `xml:"ChecksumCRC32C"`
+	ChecksumSHA1      string `xml:"ChecksumSHA1"`
+	ChecksumSHA256    string `xml:"ChecksumSHA256"`
+	ChecksumCRC64NVME string `xml:"ChecksumCRC64NVME"`
 }
 
 // minPartBytes is the S3 minimum size of every part except the last one.
@@ -62,10 +67,19 @@ func (h *Handler) createMultipart(w http.ResponseWriter, r *http.Request, bucket
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
-	id, err := h.store.CreateUpload(bucket, key, ctype)
+	algo, typ, err := uploadChecksumSpec(r)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
+	}
+	id, err := h.store.CreateUpload(bucket, key, ctype, algo, typ)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	if algo != "" {
+		w.Header().Set("X-Amz-Checksum-Algorithm", algo)
+		w.Header().Set("X-Amz-Checksum-Type", typ)
 	}
 	writeXML(w, http.StatusOK, initiateResult{
 		Xmlns:    "http://s3.amazonaws.com/doc/2006-03-01/",
@@ -81,16 +95,21 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 		h.fail(w, r, http.StatusBadRequest, "InvalidArgument", "partNumber must be between 1 and 10000.")
 		return
 	}
-	if _, err := h.store.LookupUpload(bucket, key, uploadID); err != nil {
+	up, err := h.store.LookupUpload(bucket, key, uploadID)
+	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
 	if r.Header.Get("X-Amz-Copy-Source") != "" {
-		h.uploadPartCopy(w, r, bucket, key, uploadID, partNum)
+		h.uploadPartCopy(w, r, bucket, key, uploadID, partNum, up)
 		return
 	}
 	ck, err := parseChecksum(r, scopePart)
 	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	if err := requirePartChecksum(up, ck); err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
@@ -110,14 +129,15 @@ func (h *Handler) uploadPart(w http.ResponseWriter, r *http.Request, auth sigv4.
 				return err
 			}
 		}
-		return ck.verify(res.CRC32, 0, res.SHA256)
+		return ck.verify(digestView{crc32: res.CRC32, sha256: res.SHA256})
 	})
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
 	}
 	etag := hex.EncodeToString(res.MD5)
-	if err := h.store.AddPart(bucket, key, uploadID, partNum, etag, res.Size, res.Extent); err != nil {
+	ckAlgo, ckSum := partChecksum(ck)
+	if err := h.store.AddPart(bucket, key, uploadID, partNum, etag, res.Size, res.Extent, ckAlgo, ckSum); err != nil {
 		h.store.Abandon(res.Extent)
 		h.writeErr(w, r, err)
 		return
@@ -149,6 +169,16 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 	}
 	sort.Slice(body.Parts, func(i, j int) bool { return body.Parts[i].PartNumber < body.Parts[j].PartNumber })
 	ck, err := parseChecksum(r, scopeComplete)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	preview, err := h.store.LookupUpload(bucket, key, uploadID)
+	if err != nil {
+		h.writeErr(w, r, err)
+		return
+	}
+	ck, err = alignUploadChecksum(ck, preview)
 	if err != nil {
 		h.writeErr(w, r, err)
 		return
@@ -208,13 +238,13 @@ func (h *Handler) completeMultipart(w http.ResponseWriter, r *http.Request, buck
 		if ck.active() && ck.kind == kindComposite {
 			sums := make([][]byte, len(partDigs))
 			for i, d := range partDigs {
-				sums[i] = partDigestBytes(ck.algo, d.CRC32, d.CRC32C, d.SHA256)
+				sums[i] = partDigestBytes(ck.algo, d)
 			}
 			if err := ck.verifyComposite(sums); err != nil {
 				h.writeErr(w, r, err)
 				return
 			}
-		} else if err := ck.verify(dig.CRC32, dig.CRC32C, dig.SHA256); err != nil {
+		} else if err := ck.verify(viewPayload(dig)); err != nil {
 			h.writeErr(w, r, err)
 			return
 		}
@@ -279,10 +309,21 @@ func fillCompleteChecksum(res *completeResult, ck *meta.ObjectChecksum) {
 		res.ChecksumCRC32 = val
 	case "CRC32C":
 		res.ChecksumCRC32C = val
+	case "SHA1":
+		res.ChecksumSHA1 = val
 	case "SHA256":
 		res.ChecksumSHA256 = val
+	case "CRC64NVME":
+		res.ChecksumCRC64NVME = val
 	}
 	res.ChecksumType = ck.Type
+}
+
+func partChecksum(ck *checksumState) (string, []byte) {
+	if ck == nil || ck.algo == "" || len(ck.echo) == 0 {
+		return "", nil
+	}
+	return ck.algo, append([]byte(nil), ck.echo...)
 }
 
 func verifyPartChecksumXML(parts []completePart, digs []meta.PartDigest, headerAlgo string) error {
@@ -321,6 +362,10 @@ func verifyPartChecksumXML(parts []completePart, digs []meta.PartDigest, headerA
 	switch algo {
 	case "CRC32", "CRC32C":
 		width = 4
+	case "CRC64NVME":
+		width = 8
+	case "SHA1":
+		width = 20
 	case "SHA256":
 		width = 32
 	default:
@@ -334,7 +379,7 @@ func verifyPartChecksumXML(parts []completePart, digs []meta.PartDigest, headerA
 		if partN > 0 {
 			return errChecksumComposite
 		}
-		got := partDigestBytes(algo, digs[i].CRC32, digs[i].CRC32C, digs[i].SHA256)
+		got := partDigestBytes(algo, digs[i])
 		if len(got) != len(sum) || subtle.ConstantTimeCompare(got, sum) != 1 {
 			return ckWrap(errChecksumMismatch, algo)
 		}
@@ -353,9 +398,17 @@ func listedPartAlgo(p completePart) (string, string, error) {
 		n++
 		algo, raw = "CRC32C", p.ChecksumCRC32C
 	}
+	if p.ChecksumSHA1 != "" {
+		n++
+		algo, raw = "SHA1", p.ChecksumSHA1
+	}
 	if p.ChecksumSHA256 != "" {
 		n++
 		algo, raw = "SHA256", p.ChecksumSHA256
+	}
+	if p.ChecksumCRC64NVME != "" {
+		n++
+		algo, raw = "CRC64NVME", p.ChecksumCRC64NVME
 	}
 	if n > 1 {
 		return "", "", errChecksumMulti
@@ -427,6 +480,12 @@ func writeListParts(w http.ResponseWriter, bucket, key string, up meta.Upload, e
 		writeTag(ew, "EncodingType", enc)
 	}
 	writeTag(ew, "StorageClass", "STANDARD")
+	if up.ChecksumAlgo != "" {
+		writeTag(ew, "ChecksumAlgorithm", up.ChecksumAlgo)
+	}
+	if up.ChecksumType != "" {
+		writeTag(ew, "ChecksumType", up.ChecksumType)
+	}
 	for _, n := range nums {
 		p := up.Parts[n]
 		mt := p.ModTime
@@ -438,6 +497,9 @@ func writeListParts(w http.ResponseWriter, bucket, key string, up meta.Upload, e
 		writeTag(ew, "LastModified", mt.UTC().Format("2006-01-02T15:04:05.000Z"))
 		writeTag(ew, "ETag", quoteETag(p.ETag))
 		writeTag(ew, "Size", strconv.FormatInt(p.Size, 10))
+		if name := checksumXMLName(p.ChecksumAlgo); name != "" && len(p.Checksum) > 0 {
+			writeTag(ew, name, base64.StdEncoding.EncodeToString(p.Checksum))
+		}
 		_, _ = io.WriteString(ew, "</Part>")
 	}
 	_, _ = io.WriteString(ew, "</ListPartsResult>")
@@ -570,6 +632,12 @@ func writeListUploads(w http.ResponseWriter, bucket, prefix, delim, enc, keyMark
 		writeTag(ew, "UploadId", e.id)
 		writeTag(ew, "Initiated", e.up.Created.UTC().Format("2006-01-02T15:04:05.000Z"))
 		writeTag(ew, "StorageClass", "STANDARD")
+		if e.up.ChecksumAlgo != "" {
+			writeTag(ew, "ChecksumAlgorithm", e.up.ChecksumAlgo)
+		}
+		if e.up.ChecksumType != "" {
+			writeTag(ew, "ChecksumType", e.up.ChecksumType)
+		}
 		_, _ = io.WriteString(ew, "</Upload>")
 	}
 	_, _ = io.WriteString(ew, "</ListMultipartUploadsResult>")

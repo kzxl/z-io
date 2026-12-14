@@ -2,7 +2,7 @@
 
 Tóm tắt tiếng Việt. Tài liệu chính là [README.md](README.md) (tiếng Anh).
 
-Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host. P1.6: kiểm CRC32, CRC32C và SHA-256, CORS, và hủy multipart dở sau một TTL. P1.7: liệt kê multipart dở, checksum composite, và trả checksum đã lưu khi Get/Head.
+Daemon object store một node cho ZeroUniverse, API tương thích S3 dạng path-style. P0: SigV4 qua header, Put/Get/Head/Delete, ListObjectsV2, multipart. P1: presigned URL, aws-chunked, CopyObject, GC needle mồ côi, multipart bền qua restart. P1.5: vòng GC và endpoint admin, header điều kiện, UploadPartCopy, chữ ký trailer, ListObjects v1, DeleteObjects, health/metrics, virtual-host. P1.6: kiểm CRC32, CRC32C và SHA-256, CORS, và hủy multipart dở sau một TTL. P1.7: liệt kê multipart dở, checksum composite, và trả checksum đã lưu khi Get/Head. P1.8: CORS theo bucket, checksum SHA-1 và CRC64NVME, và nhớ thuật toán checksum của multipart.
 
 Dự án độc lập: không liên kết, không được bảo trợ, và không phải sản phẩm của Amazon hay MinIO. "S3" và "Amazon S3" là trademark của Amazon. z-io không dùng logo hay tên thương mại của các bên đó.
 
@@ -40,7 +40,7 @@ Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`. 
 
 ## P1.6
 
-- **Checksum**: client gửi `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, `x-amz-checksum-sha256`, hoặc `x-amz-checksum-algorithm` là `CRC32` / `CRC32C` / `SHA256` thì byte được kiểm. Lệch là `BadDigest` và không lưu. Trailer khai trong `x-amz-trailer` cũng vậy. Response trả lại checksum. `FULL_OBJECT` dùng được trên PutObject, CopyObject và CompleteMultipartUpload. SHA-1 và CRC64NVME là `NotImplemented`. Checksum composite multipart được nhận ở P1.7.
+- **Checksum**: client gửi `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, `x-amz-checksum-sha256`, hoặc `x-amz-checksum-algorithm` là `CRC32` / `CRC32C` / `SHA256` thì byte được kiểm. Lệch là `BadDigest` và không lưu. Trailer khai trong `x-amz-trailer` cũng vậy. Response trả lại checksum. `FULL_OBJECT` dùng được trên PutObject, CopyObject và CompleteMultipartUpload. SHA-1 và CRC64NVME bị từ chối cho đến P1.8. Checksum composite multipart được nhận ở P1.7.
 - **CORS**: bật mặc định (`-cors permissive`). `OPTIONS` không cần credential. Response có `Access-Control-Allow-Origin: *`. `-cors off` tắt. `-cors https://app.example` chỉ echo đúng origin đó.
 - **TTL multipart dở**: `-upload-ttl 24h` (`0` là mặc định, giữ upload) hủy upload cũ hơn mức đó lúc khởi động và theo nhịp. DeleteBucket trả `BucketNotEmpty` khi còn upload. Sau khi hủy, `Store.GC` thu needle của part. GC giữ nguyên giờ tạo upload.
 - **Metrics**: `/metrics` thêm `uploads`, `gc_runs`, `gc_errors`, `gc_reclaimed_bytes`, `uploads_expired`, `put_latency_us`, `get_latency_us` (trung bình).
@@ -53,13 +53,19 @@ Module: `github.com/kzxl/z-io` (Go 1.22). ZeroGo được import qua `replace`. 
 - **Checksum composite**: trên CompleteMultipartUpload, `x-amz-checksum-type: COMPOSITE` và giá trị `base64-N` là checksum của các checksum từng part nối lại. `N` phải bằng số part (`InvalidRequest` nếu không khớp). Giá trị lệch là `BadDigest`. Cùng dạng đó trên PutObject hoặc UploadPart là `InvalidRequest`. `FULL_OBJECT` giữ nguyên. Checksum từng part trong XML complete được kiểm khi mọi part dùng cùng thuật toán.
 - **Checksum đã lưu**: checksum được chấp nhận lúc PutObject hoặc CompleteMultipartUpload được lưu cùng object. GetObject và HeadObject chỉ trả lại khi có `x-amz-checksum-mode: ENABLED`. Giá trị composite giữ hậu tố `-N`. CopyObject giữ checksum nguồn, trừ khi request copy gửi checksum riêng. Giá trị còn sau restart và GC.
 
+## P1.8
+
+- **CORS theo bucket**: `PUT`, `GET`, và `DELETE /{bucket}?cors`. Put thay cả document và bắt buộc `Content-MD5`. Mỗi rule có origin được phép (một dấu `*` wildcard), method (`GET`, `PUT`, `POST`, `DELETE`, `HEAD`), header tùy chọn, expose header, và max-age. Bucket đã lưu document thì dùng document đó, kể cả khi `-cors` là `off`. Request không khớp rule thì không có `Access-Control-Allow-Origin`. Bucket chưa có document thì dùng chế độ `-cors` của tiến trình. Document còn sau restart và GC. Delete khi chưa có document trả 204. Get khi chưa có document là `NoSuchCORSConfiguration`.
+- **SHA-1 và CRC64NVME**: cùng đường kiểm lúc ghi, lưu, echo response, và trả lại ở Get/Head như CRC32, CRC32C và SHA-256. Get/Head vẫn cần `x-amz-checksum-mode: ENABLED`. SHA-1 nhận `FULL_OBJECT` và `COMPOSITE`. CRC64NVME chỉ `FULL_OBJECT`. Type composite hoặc giá trị `base64-N` cho CRC64NVME là `InvalidRequest`.
+- **Thuật toán checksum multipart**: CreateMultipartUpload lưu `x-amz-checksum-algorithm` và `x-amz-checksum-type` khi client gửi thuật toán. Type mặc định là `COMPOSITE`, riêng CRC64NVME là `FULL_OBJECT`. Response trả lại cả hai header. Mỗi UploadPart phải gửi checksum đúng thuật toán đó. ListParts trả thuật toán của upload và checksum từng part đã lưu. ListMultipartUploads kèm thuật toán. CompleteMultipartUpload dùng thuật toán đã lưu khi request complete không gửi, và từ chối thuật toán hoặc type khác.
+
 CreateBucket, HeadBucket, DeleteBucket, ListBuckets và GetBucketLocation đã đủ cho client path-style cơ bản. `scripts/zprobe` sinh JSON loadtest cho ZProbe (403 không ký, GET soak có presign, SlowDown, PUT đè, Range). Presign hết hạn sau một giờ. ZProbe không tự ký request.
 
 ## Non-goals
 
 Không làm: erasure coding, cụm replica, IAM/policy đầy đủ, versioning, lifecycle, SSE-KMS, object lock, S3 Select, nén trong suốt.
 
-Cũng chưa làm: nhiều volume, checksum SHA-1 và CRC64NVME, CORS theo từng bucket, ACL, tagging.
+Cũng chưa làm: nhiều volume, ACL, tagging.
 
 ## Layout đĩa
 
@@ -98,7 +104,7 @@ Client path-style (ví dụ rclone): endpoint `http://127.0.0.1:9000`, `force_pa
 go test ./...
 ```
 
-Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, header checksum, checksum composite, lấy lại checksum, ListParts, ListMultipartUploads, CORS, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, TTL upload rồi GC, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host (kể cả bucket có dấu chấm), multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
+Test dùng `t.TempDir()`, không phụ thuộc đồng hồ ngoài (skew và hạn presign tiêm `time.Time`). Gồm sign/verify, presign hết hạn / sai chữ ký, aws-chunked, chữ ký trailer, header checksum (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), checksum composite, lấy lại checksum, ListParts (kể cả checksum từng part), ListMultipartUploads, CORS toàn cục và theo bucket, needle, meta, GC (kể cả `POST /zio/v1/gc`), ETag multipart, min part 5 MiB, TTL upload rồi GC, httptest Put/Get/Head/Delete/List v1 và v2/Copy/UploadPartCopy/DeleteObjects/header điều kiện/health/metrics/virtual-host (kể cả bucket có dấu chấm), multipart qua restart, và crash: cắt meta log sau khi needle đã ghi thì Get miss, GC không chạy lúc mở lại.
 
 ```powershell
 go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed

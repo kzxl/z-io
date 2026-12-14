@@ -3,11 +3,13 @@ package s3
 import (
 	"net/http"
 	"strings"
+
+	"github.com/kzxl/z-io/internal/meta"
 )
 
-const corsExpose = "ETag, Content-Length, Content-Type, x-amz-request-id, x-amz-checksum-crc32, x-amz-checksum-crc32c, x-amz-checksum-sha256, x-amz-checksum-type"
+const corsExpose = "ETag, Content-Length, Content-Type, x-amz-request-id, x-amz-checksum-crc32, x-amz-checksum-crc32c, x-amz-checksum-sha1, x-amz-checksum-sha256, x-amz-checksum-crc64nvme, x-amz-checksum-type"
 
-const corsAllowHeaders = "authorization,content-type,x-amz-content-sha256,x-amz-date,x-amz-checksum-algorithm,x-amz-checksum-crc32,x-amz-checksum-crc32c,x-amz-checksum-sha256"
+const corsAllowHeaders = "authorization,content-type,x-amz-content-sha256,x-amz-date,x-amz-checksum-algorithm,x-amz-checksum-mode,x-amz-checksum-type,x-amz-checksum-crc32,x-amz-checksum-crc32c,x-amz-checksum-sha1,x-amz-checksum-sha256,x-amz-checksum-crc64nvme"
 
 type corsConfig struct {
 	off   bool
@@ -43,10 +45,22 @@ func parseCORSMode(mode string) corsConfig {
 	return corsConfig{allow: allow}
 }
 
-// applyCORS sets response headers. It reports whether CORS handling is enabled,
-// including an origin that is not on the allow list (those responses omit
-// Allow-Origin so the browser rejects them).
+// applyCORS sets response headers. A bucket document wins when one is stored.
+// Otherwise the process-wide -cors mode is used. It reports whether CORS
+// handling is enabled, including an origin that is not allowed (those
+// responses omit Allow-Origin so the browser rejects them).
 func (h *Handler) applyCORS(w http.ResponseWriter, r *http.Request) bool {
+	bucket, _ := h.resolvePath(r)
+	if bucket != "" && meta.ValidBucket(bucket) {
+		if doc, ok := h.store.CORSDocument(bucket); ok {
+			applyBucketCORS(w, r, doc)
+			return true
+		}
+	}
+	return h.applyGlobalCORS(w, r)
+}
+
+func (h *Handler) applyGlobalCORS(w http.ResponseWriter, r *http.Request) bool {
 	if h.cors.off {
 		return false
 	}

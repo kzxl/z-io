@@ -1,6 +1,6 @@
 # z-io
 
-Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names. P1.6 checks CRC32, CRC32C, and SHA-256 checksums, adds CORS, and aborts incomplete multipart uploads after a TTL. P1.7 lists in-progress multipart uploads, accepts composite multipart checksums, and returns a stored checksum on GetObject and HeadObject.
+Single-node object store daemon for ZeroUniverse, with a path-style S3-compatible API. P0 covers SigV4 header auth, Put/Get/Head/Delete, ListObjectsV2, and multipart upload. P1 adds presigned URLs, aws-chunked bodies, CopyObject, orphan-needle GC, and multipart sessions that survive restart. P1.5 adds a GC loop and admin call, conditional reads and writes, UploadPartCopy, trailer signatures, ListObjects v1, DeleteObjects, health and metrics, and virtual-hosted bucket names. P1.6 checks CRC32, CRC32C, and SHA-256 checksums, adds CORS, and aborts incomplete multipart uploads after a TTL. P1.7 lists in-progress multipart uploads, accepts composite multipart checksums, and returns a stored checksum on GetObject and HeadObject. P1.8 adds per-bucket CORS, SHA-1 and CRC64NVME checksums, and remembers a multipart checksum algorithm.
 
 Independent project: not affiliated with, endorsed by, or a product of Amazon or MinIO. "S3" and "Amazon S3" are trademarks of Amazon. z-io does not use those parties' logos or trade names.
 
@@ -40,7 +40,7 @@ Vietnamese summary: [README.vi.md](README.vi.md).
 
 ## P1.6
 
-- **Checksums**: when the client sends `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, or `x-amz-checksum-sha256`, or `x-amz-checksum-algorithm` of `CRC32`, `CRC32C`, or `SHA256`, the bytes are checked. A mismatch is `BadDigest` and is not stored. A declared `x-amz-trailer` checksum is checked the same way. The response echoes the checksum. `FULL_OBJECT` is accepted on PutObject, CopyObject, and CompleteMultipartUpload. SHA-1 and CRC64NVME are `NotImplemented`. Composite multipart checksums are accepted in P1.7.
+- **Checksums**: when the client sends `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, or `x-amz-checksum-sha256`, or `x-amz-checksum-algorithm` of `CRC32`, `CRC32C`, or `SHA256`, the bytes are checked. A mismatch is `BadDigest` and is not stored. A declared `x-amz-trailer` checksum is checked the same way. The response echoes the checksum. `FULL_OBJECT` is accepted on PutObject, CopyObject, and CompleteMultipartUpload. SHA-1 and CRC64NVME were rejected until P1.8. Composite multipart checksums are accepted in P1.7.
 - **CORS**: on by default (`-cors permissive`). `OPTIONS` is answered without credentials. Responses include `Access-Control-Allow-Origin: *`. `-cors off` disables it. `-cors https://app.example` echoes that origin only.
 - **Incomplete multipart TTL**: `-upload-ttl 24h` (or `0`, the default) aborts uploads older than that at startup and on a timer. DeleteBucket is `BucketNotEmpty` while an upload is still open. After the abort, `Store.GC` can reclaim the part needles. GC keeps the original upload clock.
 - **Metrics**: `/metrics` also reports `uploads`, `gc_runs`, `gc_errors`, `gc_reclaimed_bytes`, `uploads_expired`, `put_latency_us`, and `get_latency_us` (averages).
@@ -53,13 +53,19 @@ Vietnamese summary: [README.vi.md](README.vi.md).
 - **Composite checksums**: on CompleteMultipartUpload, `x-amz-checksum-type: COMPOSITE` and a `base64-N` value are the checksum of the concatenated per-part checksums. `N` must be the part count (`InvalidRequest` otherwise). A value mismatch is `BadDigest`. The same form on PutObject or UploadPart is `InvalidRequest`. `FULL_OBJECT` is unchanged. Optional per-part checksums in the complete XML are checked when every part includes the same algorithm.
 - **Stored checksums**: a checksum accepted on PutObject or CompleteMultipartUpload is stored with the object. GetObject and HeadObject return it only when `x-amz-checksum-mode: ENABLED`. Composite values keep the `-N` suffix. CopyObject keeps the source checksum unless the copy request supplies its own. The value survives restart and GC.
 
+## P1.8
+
+- **Bucket CORS**: `PUT`, `GET`, and `DELETE /{bucket}?cors`. Put replaces the whole document and requires `Content-MD5`. Each rule has allowed origins (a single `*` wildcard is allowed), methods (`GET`, `PUT`, `POST`, `DELETE`, `HEAD`), optional headers, expose headers, and max-age. A stored document is what that bucket uses, including when `-cors` is `off`. A request that matches no rule omits `Access-Control-Allow-Origin`. A bucket with no document keeps the process-wide `-cors` mode. The document survives restart and GC. Delete on a bucket that has no document is 204. Get with no document is `NoSuchCORSConfiguration`.
+- **SHA-1 and CRC64NVME**: same write check, stored value, response echo, and Get/Head retrieval as CRC32, CRC32C, and SHA-256. Retrieval still requires `x-amz-checksum-mode: ENABLED`. SHA-1 accepts `FULL_OBJECT` and `COMPOSITE`. CRC64NVME is `FULL_OBJECT` only. A composite type or `base64-N` value for CRC64NVME is `InvalidRequest`.
+- **Multipart checksum algorithm**: CreateMultipartUpload stores `x-amz-checksum-algorithm` and `x-amz-checksum-type` when the client sends an algorithm. The default type is `COMPOSITE`, or `FULL_OBJECT` for CRC64NVME. The response repeats both headers. Each UploadPart must include that algorithm's checksum. ListParts returns the upload algorithm and each stored part checksum. ListMultipartUploads includes the algorithm. CompleteMultipartUpload uses the stored algorithm when the complete request omits one, and rejects a different algorithm or type.
+
 CreateBucket, HeadBucket, DeleteBucket, ListBuckets, and GetBucketLocation were already enough for a basic path-style client. `scripts/zprobe` writes ZProbe loadtest JSON (unsigned 403, presigned GET soak, SlowDown, PUT overwrite, Range). Presigns expire after one hour. ZProbe does not sign requests itself.
 
 ## Non-goals
 
 Not implemented: erasure coding, replica clusters, a full IAM or bucket-policy language, versioning, lifecycle, SSE-KMS, object lock, S3 Select, and transparent compression.
 
-Also not implemented: multiple volumes, SHA-1 and CRC64NVME checksums, per-bucket CORS rules, ACL, and tagging.
+Also not implemented: multiple volumes, ACL, and tagging.
 
 ## Disk layout
 
@@ -98,7 +104,7 @@ Path-style client (for example rclone): endpoint `http://127.0.0.1:9000`, `force
 go test ./...
 ```
 
-Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, checksum headers, composite multipart checksums, checksum retrieval, ListParts, ListMultipartUploads, CORS, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, upload TTL plus GC, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host (including a dotted bucket), multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
+Tests use `t.TempDir()` and do not depend on the wall clock (skew and presign expiry inject `time.Time`). Coverage includes sign/verify, expired and bad presignatures, aws-chunked, trailer signatures, checksum headers (CRC32, CRC32C, SHA-1, SHA-256, CRC64NVME), composite multipart checksums, checksum retrieval, ListParts (including part checksums), ListMultipartUploads, process-wide and per-bucket CORS, needles, meta, GC (including `POST /zio/v1/gc`), multipart ETag, the 5 MiB part minimum, upload TTL plus GC, httptest Put/Get/Head/Delete/List v1 and v2/Copy/UploadPartCopy/DeleteObjects/conditional headers/health/metrics/virtual host (including a dotted bucket), multipart across restart, and crash behavior: truncating the meta log after the needle is written makes Get miss, and Open does not run GC.
 
 ```powershell
 go run ./scripts/zprobe -endpoint http://127.0.0.1:9000 -seed

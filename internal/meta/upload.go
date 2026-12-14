@@ -11,21 +11,25 @@ import (
 
 // UploadPart is one persisted multipart part.
 type UploadPart struct {
-	ETag    string
-	Size    int64
-	Extent  volume.Extent
-	ModTime time.Time
+	ETag         string
+	Size         int64
+	Extent       volume.Extent
+	ModTime      time.Time
+	ChecksumAlgo string
+	Checksum     []byte
 }
 
 // Upload is a multipart session reloaded from the meta log.
 type Upload struct {
-	ID          string
-	Bucket      string
-	Key         string
-	ContentType string
-	Created     time.Time
-	Parts       map[int]UploadPart
-	Gen         uint64
+	ID           string
+	Bucket       string
+	Key          string
+	ContentType  string
+	Created      time.Time
+	ChecksumAlgo string
+	ChecksumType string
+	Parts        map[int]UploadPart
+	Gen          uint64
 }
 
 type liveUpload struct {
@@ -33,11 +37,15 @@ type liveUpload struct {
 	key     string
 	ctype   string
 	created time.Time
+	ckAlgo  string
+	ckType  string
 	parts   map[int]UploadPart
 }
 
 // CreateUpload records a multipart upload. The id survives process restart.
-func (s *Store) CreateUpload(bucket, key, contentType string) (string, error) {
+// ckAlgo and ckType are the checksum declared on CreateMultipartUpload.
+// Both are empty when the client did not send an algorithm.
+func (s *Store) CreateUpload(bucket, key, contentType, ckAlgo, ckType string) (string, error) {
 	if !ValidBucket(bucket) || !ValidKey(key) {
 		return "", ErrInvalidName
 	}
@@ -46,6 +54,9 @@ func (s *Store) CreateUpload(bucket, key, contentType string) (string, error) {
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
+	}
+	if err := validateUploadChecksum(ckAlgo, ckType); err != nil {
+		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -66,6 +77,8 @@ func (s *Store) CreateUpload(bucket, key, contentType string) (string, error) {
 		contentType: contentType,
 		etag:        id,
 		mtime:       time.Now().UnixNano(),
+		ckAlgo:      ckAlgo,
+		ckType:      ckType,
 	}); err != nil {
 		return "", err
 	}
@@ -73,7 +86,8 @@ func (s *Store) CreateUpload(bucket, key, contentType string) (string, error) {
 }
 
 // AddPart journals one part. ext is the offset returned by WriteNeedle.
-func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int64, ext volume.Extent) error {
+// ckAlgo and ckSum are the part checksum when the client sent one.
+func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int64, ext volume.Extent, ckAlgo string, ckSum []byte) error {
 	if part < 1 || part > 10000 || etag == "" || size < 0 {
 		return ErrInvalidName
 	}
@@ -90,6 +104,9 @@ func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int6
 	if cur.Size != size {
 		return errPartSize
 	}
+	if err := validatePartChecksum(up.ckAlgo, ckAlgo, ckSum); err != nil {
+		return err
+	}
 	if err := s.appendLocked(record{
 		op:      opUploadPart,
 		bucket:  bucket,
@@ -99,6 +116,8 @@ func (s *Store) AddPart(bucket, key, id string, part int, etag string, size int6
 		mtime:   time.Now().UnixNano(),
 		part:    uint32(part),
 		extents: []volume.Extent{cur},
+		ckAlgo:  ckAlgo,
+		ckSum:   append([]byte(nil), ckSum...),
 	}); err != nil {
 		return err
 	}
@@ -116,16 +135,19 @@ func (s *Store) LookupUpload(bucket, key, id string) (Upload, error) {
 	}
 	parts := make(map[int]UploadPart, len(up.parts))
 	for n, p := range up.parts {
+		p.Checksum = append([]byte(nil), p.Checksum...)
 		parts[n] = p
 	}
 	return Upload{
-		ID:          id,
-		Bucket:      up.bucket,
-		Key:         up.key,
-		ContentType: up.ctype,
-		Created:     up.created,
-		Parts:       parts,
-		Gen:         s.gen,
+		ID:           id,
+		Bucket:       up.bucket,
+		Key:          up.key,
+		ContentType:  up.ctype,
+		Created:      up.created,
+		ChecksumAlgo: up.ckAlgo,
+		ChecksumType: up.ckType,
+		Parts:        parts,
+		Gen:          s.gen,
 	}, nil
 }
 
@@ -142,12 +164,14 @@ func (s *Store) ListUploads(bucket string) ([]Upload, error) {
 			continue
 		}
 		out = append(out, Upload{
-			ID:          id,
-			Bucket:      up.bucket,
-			Key:         up.key,
-			ContentType: up.ctype,
-			Created:     up.created,
-			Gen:         s.gen,
+			ID:           id,
+			Bucket:       up.bucket,
+			Key:          up.key,
+			ContentType:  up.ctype,
+			Created:      up.created,
+			ChecksumAlgo: up.ckAlgo,
+			ChecksumType: up.ckType,
+			Gen:          s.gen,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -270,6 +294,56 @@ func (s *Store) CopyObject(dstBucket, dstKey, srcBucket, srcKey, contentType str
 		return Object{}, err
 	}
 	return obj, nil
+}
+
+func validateUploadChecksum(algo, typ string) error {
+	switch algo {
+	case "":
+		if typ != "" {
+			return ErrInvalidName
+		}
+		return nil
+	case "CRC32", "CRC32C", "SHA1", "SHA256":
+		if typ != "FULL_OBJECT" && typ != "COMPOSITE" {
+			return ErrInvalidName
+		}
+	case "CRC64NVME":
+		if typ != "FULL_OBJECT" {
+			return ErrInvalidName
+		}
+	default:
+		return ErrInvalidName
+	}
+	return nil
+}
+
+func validatePartChecksum(uploadAlgo, algo string, sum []byte) error {
+	if algo == "" {
+		if len(sum) != 0 || uploadAlgo != "" {
+			return ErrInvalidName
+		}
+		return nil
+	}
+	if uploadAlgo != "" && algo != uploadAlgo {
+		return ErrInvalidName
+	}
+	n := 0
+	switch algo {
+	case "CRC32", "CRC32C":
+		n = 4
+	case "CRC64NVME":
+		n = 8
+	case "SHA1":
+		n = 20
+	case "SHA256":
+		n = 32
+	default:
+		return ErrInvalidName
+	}
+	if len(sum) != n {
+		return ErrInvalidName
+	}
+	return nil
 }
 
 func newUploadID() (string, error) {

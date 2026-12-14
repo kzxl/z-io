@@ -235,6 +235,16 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 				return err
 			}
 		}
+		if b.cors != "" {
+			if err := write(record{
+				op:          opPutCORS,
+				bucket:      name,
+				contentType: b.cors,
+				mtime:       b.created.UnixNano(),
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	ids := make([]string, 0, len(s.uploads))
 	for id := range s.uploads {
@@ -254,6 +264,8 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 			contentType: up.ctype,
 			etag:        id,
 			mtime:       created.UnixNano(),
+			ckAlgo:      up.ckAlgo,
+			ckType:      up.ckType,
 		}); err != nil {
 			return err
 		}
@@ -281,6 +293,8 @@ func (s *Store) writeSnapshot(mapping map[int64]volume.Extent) error {
 				mtime:   mt,
 				part:    uint32(n),
 				extents: exts,
+				ckAlgo:  p.ChecksumAlgo,
+				ckSum:   append([]byte(nil), p.Checksum...),
 			}); err != nil {
 				return err
 			}

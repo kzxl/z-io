@@ -7,6 +7,7 @@
 package meta
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -54,11 +55,14 @@ type PayloadDigest struct {
 	CRC32  uint32
 	CRC32C uint32
 	SHA256 []byte
+	SHA1   []byte
+	CRC64  uint64
 	Size   int64
 }
 
 // ObjectChecksum is an additional checksum stored with an object.
-// Algo is CRC32, CRC32C, or SHA256. Type is FULL_OBJECT or COMPOSITE.
+// Algo is CRC32, CRC32C, SHA1, SHA256, or CRC64NVME.
+// Type is FULL_OBJECT or COMPOSITE. CRC64NVME is FULL_OBJECT only.
 // Parts is the multipart part count for a composite checksum.
 type ObjectChecksum struct {
 	Algo  string
@@ -91,6 +95,7 @@ type BucketInfo struct {
 type bucket struct {
 	created time.Time
 	objects map[string]*Object
+	cors    string
 }
 
 // Store is the on-disk index plus the volume it references.
@@ -384,6 +389,13 @@ func checkObjectChecksum(obj Object) error {
 	switch obj.ChecksumAlgo {
 	case "CRC32", "CRC32C":
 		n = 4
+	case "CRC64NVME":
+		n = 8
+		if obj.ChecksumType == "COMPOSITE" {
+			return fmt.Errorf("meta: bad checksum")
+		}
+	case "SHA1":
+		n = 20
 	case "SHA256":
 		n = 32
 	default:
@@ -522,7 +534,7 @@ func (s *Store) ChecksumMatch(exts []volume.Extent, gen uint64) (uint32, int64, 
 	return d.CRC32, d.Size, nil
 }
 
-// DigestExtents streams extents and returns CRC32, CRC32C, and SHA-256.
+// DigestExtents streams extents and returns CRC32, CRC32C, SHA-1, SHA-256, and CRC64NVME.
 func (s *Store) DigestExtents(exts []volume.Extent) (PayloadDigest, error) {
 	s.mu.RLock()
 	gen := s.gen
@@ -540,6 +552,8 @@ type PartDigest struct {
 	CRC32  uint32
 	CRC32C uint32
 	SHA256 []byte
+	SHA1   []byte
+	CRC64  uint64
 	Size   int64
 }
 
@@ -565,6 +579,8 @@ func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []
 	full32 := crc32.NewIEEE()
 	full32c := crc32.New(crc32cTable)
 	fullSHA := sha256.New()
+	fullSHA1 := sha1.New()
+	full64 := NewCRC64NVME()
 	parts := make([]PartDigest, len(readers))
 	buf := make([]byte, 128<<10)
 	var total int64
@@ -572,17 +588,24 @@ func (s *Store) DigestParts(exts []volume.Extent, gen uint64) (PayloadDigest, []
 		p32 := crc32.NewIEEE()
 		p32c := crc32.New(crc32cTable)
 		pSHA := sha256.New()
-		n, err := io.CopyBuffer(io.MultiWriter(p32, p32c, pSHA, full32, full32c, fullSHA), r, buf)
+		pSHA1 := sha1.New()
+		p64 := NewCRC64NVME()
+		n, err := io.CopyBuffer(io.MultiWriter(p32, p32c, pSHA, pSHA1, p64, full32, full32c, fullSHA, fullSHA1, full64), r, buf)
 		if err != nil {
 			return PayloadDigest{}, nil, err
 		}
-		parts[i] = PartDigest{CRC32: p32.Sum32(), CRC32C: p32c.Sum32(), SHA256: pSHA.Sum(nil), Size: n}
+		parts[i] = PartDigest{
+			CRC32: p32.Sum32(), CRC32C: p32c.Sum32(), SHA256: pSHA.Sum(nil),
+			SHA1: pSHA1.Sum(nil), CRC64: p64.Sum64(), Size: n,
+		}
 		total += n
 	}
 	return PayloadDigest{
 		CRC32:  full32.Sum32(),
 		CRC32C: full32c.Sum32(),
 		SHA256: fullSHA.Sum(nil),
+		SHA1:   fullSHA1.Sum(nil),
+		CRC64:  full64.Sum64(),
 		Size:   total,
 	}, parts, nil
 }
@@ -606,8 +629,10 @@ func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) 
 	c32 := crc32.NewIEEE()
 	c32c := crc32.New(crc32cTable)
 	sh := sha256.New()
+	sh1 := sha1.New()
+	c64 := NewCRC64NVME()
 	buf := make([]byte, 128<<10)
-	n, err := io.CopyBuffer(io.MultiWriter(c32, c32c, sh), r, buf)
+	n, err := io.CopyBuffer(io.MultiWriter(c32, c32c, sh, sh1, c64), r, buf)
 	if err != nil {
 		return PayloadDigest{}, err
 	}
@@ -615,6 +640,8 @@ func (s *Store) digest(exts []volume.Extent, gen uint64) (PayloadDigest, error) 
 		CRC32:  c32.Sum32(),
 		CRC32C: c32c.Sum32(),
 		SHA256: sh.Sum(nil),
+		SHA1:   sh1.Sum(nil),
+		CRC64:  c64.Sum64(),
 		Size:   n,
 	}, nil
 }
@@ -752,6 +779,8 @@ func (s *Store) apply(rec record) {
 			key:     rec.key,
 			ctype:   rec.contentType,
 			created: time.Unix(0, rec.mtime).UTC(),
+			ckAlgo:  rec.ckAlgo,
+			ckType:  rec.ckType,
 			parts:   map[int]UploadPart{},
 		}
 	case opUploadPart:
@@ -764,13 +793,23 @@ func (s *Store) apply(rec record) {
 			mt = time.Unix(0, rec.mtime).UTC()
 		}
 		up.parts[int(rec.part)] = UploadPart{
-			ETag:    rec.etag,
-			Size:    rec.size,
-			Extent:  rec.extents[0],
-			ModTime: mt,
+			ETag:         rec.etag,
+			Size:         rec.size,
+			Extent:       rec.extents[0],
+			ModTime:      mt,
+			ChecksumAlgo: rec.ckAlgo,
+			Checksum:     append([]byte(nil), rec.ckSum...),
 		}
 	case opUploadDrop:
 		delete(s.uploads, rec.key)
+	case opPutCORS:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.cors = rec.contentType
+		}
+	case opDeleteCORS:
+		if b, ok := s.buckets[rec.bucket]; ok {
+			b.cors = ""
+		}
 	}
 }
 

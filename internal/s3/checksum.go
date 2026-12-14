@@ -1,6 +1,7 @@
 package s3
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -17,11 +18,11 @@ import (
 	"github.com/kzxl/z-io/internal/sigv4"
 )
 
-// Supported object checksums are CRC32 (IEEE), CRC32C (Castagnoli), and SHA-256.
-// SHA-1 and CRC64NVME are rejected.
-// A composite multipart checksum is the checksum of the concatenated per-part
-// checksums, written as base64-N where N is the part count. It is accepted on
-// CompleteMultipartUpload only.
+// Supported object checksums are CRC32 (IEEE), CRC32C (Castagnoli), SHA-1,
+// SHA-256, and CRC64NVME. A composite multipart checksum is the checksum of
+// the concatenated per-part checksums, written as base64-N where N is the
+// part count. It is accepted on CompleteMultipartUpload for every algorithm
+// except CRC64NVME, which is FULL_OBJECT only.
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 
 const (
@@ -36,6 +37,8 @@ var (
 	errChecksumMulti     = errors.New("multiple checksums")
 	errChecksumComposite = errors.New("composite checksum")
 	errChecksumParts     = errors.New("checksum part count")
+	errChecksumType      = errors.New("checksum type")
+	errChecksumRequired  = errors.New("checksum required")
 )
 
 type ckErr struct {
@@ -63,9 +66,9 @@ type checksumHeader struct {
 var checksumHeaders = []checksumHeader{
 	{"X-Amz-Checksum-Crc32", "CRC32", 4, true},
 	{"X-Amz-Checksum-Crc32c", "CRC32C", 4, true},
+	{"X-Amz-Checksum-Sha1", "SHA1", 20, true},
 	{"X-Amz-Checksum-Sha256", "SHA256", 32, true},
-	{"X-Amz-Checksum-Sha1", "SHA1", 20, false},
-	{"X-Amz-Checksum-Crc64nvme", "CRC64NVME", 8, false},
+	{"X-Amz-Checksum-Crc64nvme", "CRC64NVME", 8, true},
 }
 
 // checksumState verifies a checksum the client declared, or computes one
@@ -88,11 +91,29 @@ type checksumState struct {
 	object    bool
 	inner     io.Reader
 	crc32c    hash.Hash32
+	extra     hash.Hash
 	echo      []byte
+	typeSet   bool
+}
+
+// digestView is the checksum material available after a write or a reread.
+// Streaming SHA-1, CRC32C, and CRC64NVME are taken from the reader hash
+// when that hash ran. CRC32 and SHA-256 come from the needle.
+type digestView struct {
+	crc32  uint32
+	crc32c uint32
+	sha256 []byte
+	sha1   []byte
+	crc64  uint64
+}
+
+func viewPayload(d meta.PayloadDigest) digestView {
+	return digestView{crc32: d.CRC32, crc32c: d.CRC32C, sha256: d.SHA256, sha1: d.SHA1, crc64: d.CRC64}
 }
 
 func parseChecksum(r *http.Request, scope checksumScope) (*checksumState, error) {
 	typ := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Type")))
+	typeSet := typ != ""
 	switch typ {
 	case "", kindFull:
 	case kindComposite:
@@ -123,9 +144,6 @@ func parseChecksum(r *http.Request, scope checksumScope) (*checksumState, error)
 		algo, ok := algoFromTrailer(name)
 		if !ok {
 			continue
-		}
-		if algo == "SHA1" || algo == "CRC64NVME" {
-			return nil, errChecksumAlgo
 		}
 		if len(declared) > 0 && !declared[algo] {
 			return nil, errChecksumMulti
@@ -178,9 +196,14 @@ func parseChecksum(r *http.Request, scope checksumScope) (*checksumState, error)
 			return nil, errChecksumInvalid
 		}
 		st.want = sum
+		typeSet = true
 	}
 	if st.object && st.kind == "" {
 		st.kind = kindFull
+	}
+	st.typeSet = typeSet
+	if st.algo == "CRC64NVME" && st.kind == kindComposite {
+		return nil, errChecksumType
 	}
 	return st, nil
 }
@@ -192,14 +215,36 @@ func (st *checksumState) wrap(body io.Reader) io.Reader {
 		return body
 	}
 	st.inner = body
-	if body != nil && (st.algo == "CRC32C" || st.declared["CRC32C"]) {
-		st.crc32c = crc32.New(crc32cTable)
-		return &hashingReader{r: body, h: st.crc32c}
+	if h := st.prepareHash(); body != nil && h != nil {
+		return &hashingReader{r: body, h: h}
 	}
 	return body
 }
 
-func (st *checksumState) verify(crc32v, crc32c uint32, sha []byte) error {
+func (st *checksumState) prepareHash() hash.Hash {
+	algo := st.algo
+	if algo == "" {
+		for a := range st.declared {
+			algo = a
+			break
+		}
+	}
+	switch algo {
+	case "CRC32C":
+		st.crc32c = crc32.New(crc32cTable)
+		return st.crc32c
+	case "SHA1":
+		st.extra = sha1.New()
+		return st.extra
+	case "CRC64NVME":
+		st.extra = meta.NewCRC64NVME()
+		return st.extra
+	default:
+		return nil
+	}
+}
+
+func (st *checksumState) verify(v digestView) error {
 	if st == nil {
 		return nil
 	}
@@ -211,26 +256,44 @@ func (st *checksumState) verify(crc32v, crc32c uint32, sha []byte) error {
 	if algo == "" {
 		return nil
 	}
-	var got []byte
-	switch algo {
-	case "CRC32":
-		got = u32be(crc32v)
-	case "CRC32C":
-		if st.crc32c != nil {
-			got = st.crc32c.Sum(nil)
-		} else {
-			got = u32be(crc32c)
-		}
-	case "SHA256":
-		got = append([]byte(nil), sha...)
-	default:
-		return errChecksumAlgo
+	got, err := st.sumOf(v)
+	if err != nil {
+		return err
 	}
 	if want != nil && (len(got) != len(want) || subtle.ConstantTimeCompare(got, want) != 1) {
 		return ckWrap(errChecksumMismatch, algo)
 	}
 	st.echo = append([]byte(nil), got...)
 	return nil
+}
+
+func (st *checksumState) sumOf(v digestView) ([]byte, error) {
+	switch st.algo {
+	case "CRC32":
+		return u32be(v.crc32), nil
+	case "CRC32C":
+		if st.crc32c != nil {
+			return st.crc32c.Sum(nil), nil
+		}
+		return u32be(v.crc32c), nil
+	case "SHA256":
+		return append([]byte(nil), v.sha256...), nil
+	case "SHA1":
+		if st.extra != nil {
+			return st.extra.Sum(nil), nil
+		}
+		if len(v.sha1) != 20 {
+			return nil, errChecksumInvalid
+		}
+		return append([]byte(nil), v.sha1...), nil
+	case "CRC64NVME":
+		if st.extra != nil {
+			return st.extra.Sum(nil), nil
+		}
+		return u64be(v.crc64), nil
+	default:
+		return nil, errChecksumAlgo
+	}
 }
 
 // verifyComposite checks a multipart composite checksum.
@@ -375,10 +438,8 @@ func normalizeAlgo(raw string) (string, error) {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "":
 		return "", nil
-	case "CRC32", "CRC32C", "SHA256":
+	case "CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME":
 		return strings.ToUpper(strings.TrimSpace(raw)), nil
-	case "SHA1", "CRC64NVME":
-		return "", errChecksumAlgo
 	default:
 		return "", errChecksumInvalid
 	}
@@ -433,9 +494,14 @@ func compositeChecksum(algo string, partSums [][]byte) ([]byte, error) {
 		return u32be(crc32.ChecksumIEEE(buf)), nil
 	case "CRC32C":
 		return u32be(crc32.Checksum(buf, crc32cTable)), nil
+	case "SHA1":
+		sum := sha1.Sum(buf)
+		return sum[:], nil
 	case "SHA256":
 		sum := sha256.Sum256(buf)
 		return sum[:], nil
+	case "CRC64NVME":
+		return nil, errChecksumType
 	default:
 		return nil, errChecksumAlgo
 	}
@@ -463,16 +529,37 @@ func writeStoredChecksum(h http.Header, obj meta.Object) {
 	}
 }
 
-func partDigestBytes(algo string, crc32v, crc32c uint32, sha []byte) []byte {
+func partDigestBytes(algo string, d meta.PartDigest) []byte {
 	switch algo {
 	case "CRC32":
-		return u32be(crc32v)
+		return u32be(d.CRC32)
 	case "CRC32C":
-		return u32be(crc32c)
+		return u32be(d.CRC32C)
+	case "SHA1":
+		return append([]byte(nil), d.SHA1...)
 	case "SHA256":
-		return append([]byte(nil), sha...)
+		return append([]byte(nil), d.SHA256...)
+	case "CRC64NVME":
+		return u64be(d.CRC64)
 	default:
 		return nil
+	}
+}
+
+func checksumXMLName(algo string) string {
+	switch algo {
+	case "CRC32":
+		return "ChecksumCRC32"
+	case "CRC32C":
+		return "ChecksumCRC32C"
+	case "SHA1":
+		return "ChecksumSHA1"
+	case "SHA256":
+		return "ChecksumSHA256"
+	case "CRC64NVME":
+		return "ChecksumCRC64NVME"
+	default:
+		return ""
 	}
 }
 
@@ -494,8 +581,12 @@ func checksumHeaderName(algo string) string {
 		return "X-Amz-Checksum-Crc32"
 	case "CRC32C":
 		return "X-Amz-Checksum-Crc32c"
+	case "SHA1":
+		return "X-Amz-Checksum-Sha1"
 	case "SHA256":
 		return "X-Amz-Checksum-Sha256"
+	case "CRC64NVME":
+		return "X-Amz-Checksum-Crc64nvme"
 	default:
 		return "X-Amz-Checksum"
 	}
@@ -503,7 +594,7 @@ func checksumHeaderName(algo string) string {
 
 func checksumHeaderLabel(algo string) string {
 	switch algo {
-	case "CRC32", "CRC32C", "SHA256":
+	case "CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME":
 		return strings.ToLower(checksumHeaderName(algo))
 	default:
 		return "checksum"
@@ -514,6 +605,97 @@ func u32be(v uint32) []byte {
 	b := make([]byte, 4)
 	binary.BigEndian.PutUint32(b, v)
 	return b
+}
+
+func u64be(v uint64) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, v)
+	return b
+}
+
+// uploadChecksumSpec reads the algorithm declared on CreateMultipartUpload.
+// CRC64NVME defaults to FULL_OBJECT. Every other algorithm defaults to COMPOSITE.
+func uploadChecksumSpec(r *http.Request) (string, string, error) {
+	for i := range checksumHeaders {
+		if strings.TrimSpace(r.Header.Get(checksumHeaders[i].name)) != "" {
+			return "", "", errChecksumInvalid
+		}
+	}
+	algo, err := normalizeAlgo(r.Header.Get("X-Amz-Checksum-Algorithm"))
+	if err != nil {
+		return "", "", err
+	}
+	typ := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Type")))
+	if algo == "" {
+		if typ != "" {
+			return "", "", errChecksumInvalid
+		}
+		return "", "", nil
+	}
+	switch typ {
+	case "":
+		if algo == "CRC64NVME" {
+			typ = kindFull
+		} else {
+			typ = kindComposite
+		}
+	case kindFull:
+	case kindComposite:
+		if algo == "CRC64NVME" {
+			return "", "", errChecksumType
+		}
+	default:
+		return "", "", errChecksumInvalid
+	}
+	return algo, typ, nil
+}
+
+// alignUploadChecksum applies the algorithm remembered at CreateMultipartUpload.
+// A complete request that names a different algorithm or type is rejected.
+// A complete request that omits both keeps the upload's algorithm and type.
+func alignUploadChecksum(st *checksumState, up meta.Upload) (*checksumState, error) {
+	if up.ChecksumAlgo == "" {
+		return st, nil
+	}
+	if st == nil {
+		return &checksumState{algo: up.ChecksumAlgo, kind: up.ChecksumType, object: true}, nil
+	}
+	if st.algo != "" && st.algo != up.ChecksumAlgo {
+		return nil, errChecksumMulti
+	}
+	st.algo = up.ChecksumAlgo
+	if up.ChecksumType != "" {
+		if st.typeSet && st.kind != up.ChecksumType {
+			return nil, errChecksumType
+		}
+		if !st.typeSet {
+			st.kind = up.ChecksumType
+		}
+	}
+	if st.algo == "CRC64NVME" && st.kind == kindComposite {
+		return nil, errChecksumType
+	}
+	if st.object && st.kind == "" {
+		st.kind = kindFull
+	}
+	return st, nil
+}
+
+// requirePartChecksum demands a part checksum when the upload declared one.
+func requirePartChecksum(up meta.Upload, ck *checksumState) error {
+	if up.ChecksumAlgo == "" {
+		return nil
+	}
+	if ck == nil || ck.algo == "" {
+		return errChecksumRequired
+	}
+	if ck.algo != up.ChecksumAlgo {
+		return errChecksumMulti
+	}
+	if len(ck.want) == 0 && len(ck.declared) == 0 {
+		return errChecksumRequired
+	}
+	return nil
 }
 
 type hashingReader struct {
